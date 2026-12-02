@@ -1,0 +1,397 @@
+///////////////////////////////////////////////////////////////////////////////
+version="rlct_filter.lib 0.1 2026-10";
+category="Singularities";
+info="
+LIBRARY:  rlct_filter.lib   Stratify -> lci/lc test -> 'lambda = c/2' test
+                            for RLCT of K = sum f_i^2 at a point (shifted to 0)
+
+THEORY (summary):
+  K ~ sum f_i^2,  I = (f_1..f_r),  X = V(I),  c = codim_0 X.
+  * lambda(K) = lct_R(I)/2  and  lct_R(I) >= lct_C(I)
+  * lct_{C,0}(I) <= c always
+  * a real arc of smooth points of a codim-c component reaching 0
+      => lct_R(I) <= c  (=> lambda <= c/2)
+  * Ein-Mustata (inversion of adjunction, lci): if I is radical, X lci, normal:
+      X log canonical <=> lct_C(I) = c
+  * With the arc, lct_C(I) = c  =>  lambda = c/2 exactly.
+    If moreover X canonical (smooth, or hypersurface with Saito's minimal
+    exponent > 1), the complex pole order is 1, hence m = 1.
+  * lct is computed from Bernstein-Sato polynomials (bfun.lib):
+      hypersurface: lct = -(largest root of b_f)
+      ideal: lct(I) = k * lct(g_1***g_k), g_i general in I, k = c+1
+             (Lazarsfeld, Positivity II, 9.2.28)  -- randomised
+    The b-function is GLOBAL, so lct_global <= lct_0.  Since lct_0 <= c,
+    'lct_global = c' still proves lct_0 = c.
+
+PROCEDURES:
+  rlctFilter(I, arc [, opts]);  full report at the origin
+  bfctData(f);                  list(lct(f), minimal exponent, b-roots)
+  lctIdealGeneric(I, c);        lct of an ideal via general products
+  rrrSetup(M,N,H,r);            reduced rank regression / 2-layer linear net
+  rrrArc(M,N,H,r);              witness real arc for rrrSetup
+  aoyagiRRR(M,N,H,r);           exact (lambda, m) of Aoyagi-Watanabe 2005
+";
+
+LIB "primdec.lib";
+LIB "bfun.lib";
+
+///////////////////////////////////////////////////////////////////////////////
+// helpers
+
+static proc atOrigin(ideal P)
+{
+  int i;
+  ideal Z = P;
+  for (i = 1; i <= nvars(basering); i++) { Z = subst(Z, var(i), 0); }
+  return(size(Z) == 0);
+}
+
+// local ring (ds ordering) copy of the basering
+static proc localRing()
+{
+  list rl = ringlist(basering);
+  rl[3] = list(list("ds", 1:nvars(basering)), list("C", intvec(0)));
+  def RL = ring(rl);
+  return(RL);
+}
+
+// local dimension at the origin
+proc localDim(ideal J)
+{
+  def R = basering;
+  def RL = localRing(); setring RL;
+  ideal J = imap(R, J);
+  int d = dim(std(J));
+  setring R;
+  return(d);
+}
+
+// number of minimal generators of I in the local ring at 0, and local
+// minimal generators mapped back
+proc localMinbase(ideal I)
+{
+  def R = basering;
+  def RL = localRing(); setring RL;
+  ideal I = imap(R, I);
+  ideal G = minbase(I);
+  setring R;
+  ideal G = imap(RL, G);
+  return(G);
+}
+
+// is J contained in I locally at 0 ?
+static proc locallyContained(ideal J, ideal I)
+{
+  def R = basering;
+  def RL = localRing(); setring RL;
+  ideal I = imap(R, I); ideal J = imap(R, J);
+  int ok = (size(reduce(J, std(I))) == 0);
+  setring R;
+  return(ok);
+}
+
+static proc numToString(number a) { return(string(a)); }
+
+///////////////////////////////////////////////////////////////////////////////
+// b-function data of a polynomial
+
+proc bfctData(poly f)
+"USAGE:  bfctData(f)
+RETURN: list(lct, alphaTilde, roots, mults, hasAlpha)
+        lct = -largest root of b_f;
+        alphaTilde = Saito's minimal exponent = -largest root of b_f/(s+1)
+        (hasAlpha=0 means b_f/(s+1) = 1, i.e. f smooth)
+"
+{
+  list L = bfct(f, 1);     // eng=1 (std): default slimgb can stall, e.g. on x2+y2+z2
+  ideal rt = L[1]; intvec mu = L[2];
+  int i;
+  number mx = leadcoef(rt[1]);
+  for (i = 2; i <= size(rt); i++) { if (leadcoef(rt[i]) > mx) { mx = leadcoef(rt[i]); } }
+  number lct = -mx;
+  int has = 0; number mx2;
+  for (i = 1; i <= size(rt); i++)
+  {
+    number q = leadcoef(rt[i]);
+    // drop one factor (s+1): skip root -1 if its multiplicity is 1
+    // (no 'continue' here: in Singular it skips the for-increment)
+    if (!(q == -1 && mu[i] == 1))
+    {
+      if (!has) { mx2 = q; has = 1; }
+      else { if (q > mx2) { mx2 = q; } }
+    }
+    kill q;
+  }
+  number at = -mx2;
+  return(list(lct, at, rt, mu, has));
+}
+
+proc lctIdealGeneric(ideal I, int c)
+"USAGE:  lctIdealGeneric(I, c); c >= lct(I) (e.g. the codimension)
+RETURN: number, lct_C(I) (global) via k*lct(g_1***g_k), k=c+1, g_i random
+        combinations of the generators.  Probabilistic; cost grows fast.
+"
+{
+  int k = c + 1; int i, j;
+  poly f = 1;
+  for (i = 1; i <= k; i++)
+  {
+    poly g = 0;
+    for (j = 1; j <= ncols(I); j++) { g = g + random(1, 97) * I[j]; }
+    f = f * g; kill g;
+  }
+  list B = bfctData(f);
+  number l = B[1];
+  return(k * l);
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// real arc check: arc is a string "e_1, ..., e_n" of expressions in the
+// parameter t with arc(0) = 0.  Checks over Q(t):
+//   I(arc(t)) = 0,  arc lies on a top-dimensional component P,
+//   rank Jac(I)(arc(t)) = c.
+// Then arc(t), t != 0 small, are smooth real points of X of real local
+// dimension n-c tending to 0.
+
+static proc arcCheck(ideal I, list tops, int c, string arcstr)
+{
+  def R = basering;
+  list rl = ringlist(R);
+  rl[1] = list(0, list("t"), list(list("lp", intvec(1))), ideal(0));
+  def RT = ring(rl); setring RT;
+  ideal I = imap(R, I);
+  list tops = imap(R, tops);
+  execute("ideal arc = " + arcstr + ";");
+  map phi = RT, arc;
+  int onX = (size(phi(I)) == 0);
+  int onTop = 0; int i;
+  for (i = 1; i <= size(tops); i++)
+  {
+    ideal Pt = tops[i];
+    if (size(phi(Pt)) == 0) { onTop = 1; }
+    kill Pt;
+  }
+  matrix JI = jacob(I);
+  matrix J = phi(JI);
+  int rk = rank(J);
+  setring R;
+  return(list(onX, onTop, rk));
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// main filter
+
+proc rlctFilter(ideal I, string arcstr, list #)
+"USAGE:  rlctFilter(I, arc [, maxLctVars]);
+         I : f_1..f_r with K ~ sum f_i^2, the point of interest is 0
+         arc : string \"e_1,...,e_n\" in parameter t (\"\" = none)
+         maxLctVars : run the (costly) generic-product lct for non-hypersurface
+                      ideals only if nvars <= maxLctVars (default 3)
+RETURN: list(verdict string, lambda (number, valid iff decided),
+             m (int, 0 = unknown), c, nTop)
+"
+{
+  int maxLctVars = 3;
+  if (size(#) > 0) { maxLctVars = #[1]; }
+  int n = nvars(basering);
+  I = simplify(I, 2);
+  string pad = "  ";
+
+  // ---- 1. stratification: components through 0, Sing(X) -------------------
+  list mA = minAssGTZ(I);
+  list comps; int i, j;
+  for (i = 1; i <= size(mA); i++) { if (atOrigin(mA[i])) { comps = insert(comps, mA[i], size(comps)); } }
+  int dX = localDim(I);
+  int c = n - dX;
+  list tops; intvec cdims;
+  for (i = 1; i <= size(comps); i++)
+  {
+    int di = localDim(comps[i]);
+    cdims[i] = n - di;
+    if (di == dX) { tops = insert(tops, comps[i], size(tops)); }
+    kill di;
+  }
+  int equi = (size(tops) == size(comps));
+  // Sing(X) = union of pairwise intersections and Sing of components
+  int dSing = -1;
+  for (i = 1; i <= size(comps); i++)
+  {
+    int ci = cdims[i];
+    ideal Pi = comps[i];
+    matrix Jm = jacob(Pi);
+    ideal Si = Pi + minor(Jm, ci);
+    if (atOrigin(Si)) { if (localDim(Si) > dSing) { dSing = localDim(Si); } }
+    for (j = i + 1; j <= size(comps); j++)
+    {
+      ideal Sij = comps[i] + comps[j];
+      if (localDim(Sij) > dSing) { dSing = localDim(Sij); }
+      kill Sij;
+    }
+    kill ci; kill Si; kill Pi; kill Jm;
+  }
+  // also non-reducedness counts as singular (handled by radical test below)
+  "--- stratification at 0 -------------------------------------------";
+  pad + "n = " + string(n) + ",  dim_0 X = " + string(dX) + ",  c = codim_0 X = " + string(c);
+  pad + "components through 0: " + string(size(comps)) + "  (codims " + string(cdims)
+      + "),  top-dimensional: " + string(size(tops));
+  if (dSing < 0) { pad + "Sing(X)_red near 0: empty (X_red smooth at 0)"; }
+  else { pad + "dim_0 Sing(X_red) = " + string(dSing); }
+
+  // ---- 2. local algebra: radical / lci / smooth / normal --------------------
+  ideal radI = radical(I);
+  int isRad = locallyContained(radI, I);
+  ideal G = localMinbase(I);
+  int mg = size(G);
+  int lci = equi && isRad && (mg == c);
+  matrix J0 = jacob(I);
+  for (i = 1; i <= n; i++) { J0 = subst(J0, var(i), 0); }
+  int smooth = isRad && (rank(J0) == c);
+  int normal = lci && (dSing <= dX - 2);
+  "--- local tests ----------------------------------------------------";
+  pad + "radical at 0: " + string(isRad) + ",  mu(I_0) = " + string(mg)
+      + ",  lci: " + string(lci) + ",  smooth: " + string(smooth) + ",  normal: " + string(normal);
+
+  // ---- 3. real density via an arc ------------------------------------------
+  int arcOK = 0;
+  if (arcstr != "")
+  {
+    list ac = arcCheck(I, tops, c, arcstr);
+    arcOK = ac[1] && ac[2] && (ac[3] == c);
+    pad + "real arc: on X " + string(ac[1]) + ", on top comp. " + string(ac[2])
+        + ", rank Jac = " + string(ac[3]) + "  => " + string(arcOK);
+  }
+  else { pad + "real arc: none given"; }
+
+  // ---- 4. lct and canonicity -----------------------------------------------
+  number lct = -1; int haveLct = 0; int canonical = 0;
+  if (smooth) { lct = c; haveLct = 1; canonical = 1; }
+  else
+  {
+    if (c == 1 && mg == 1)                      // hypersurface
+    {
+      list B = bfctData(G[1]);
+      lct = B[1]; haveLct = 1;
+      if (normal && (!B[5] || B[2] > 1)) { canonical = 1; }  // Saito: rational <=> alpha~ > 1
+      pad + "b-function roots: " + string(B[3]) + "  mult " + string(B[4]);
+      if (B[5]) { pad + "minimal exponent alpha~ = " + string(B[2]); }
+    }
+    else
+    {
+      if (n <= maxLctVars)
+      {
+        lct = lctIdealGeneric(I, c); haveLct = 1;
+        pad + "(generic-product lct, randomised)";
+      }
+    }
+  }
+  if (haveLct) { pad + "lct_C (global) = " + string(lct); }
+  else { pad + "lct_C: not computed"; }
+
+  // ---- 5. verdict ----------------------------------------------------------
+  string v; number lam = c; lam = lam / 2; int m = 0;
+  if (!arcOK)
+  {
+    v = "UNDECIDED: real points not shown dense near 0";
+    if (haveLct) { v = v + "; complex bound lambda >= " + string(lct / 2); }
+  }
+  else
+  {
+    if (haveLct && lct == c)
+    {
+      if (canonical) { m = 1; }
+      v = "lambda = c/2 = " + string(lam);
+      if (normal) { v = v + "  [normal lci: X is log canonical (Ein-Mustata)]"; }
+      else { v = v + "  [lct computed directly; Ein-Mustata n/a]"; }
+      if (m == 1) { v = v + ", m = 1 (canonical)"; }
+      else { v = v + ", m not determined"; }
+    }
+    else
+    {
+      if (haveLct)
+      {
+        v = "lct_C = " + string(lct) + " < c: need resolution; "
+            + string(lct / 2) + " <= lambda <= " + string(lam);
+      }
+      else
+      {
+        v = "FILTER INCONCLUSIVE (not lci / lct not computed): lambda <= c/2 = " + string(lam);
+      }
+    }
+  }
+  "=> " + v;
+  return(list(v, lam, m, c, size(tops)));
+}
+
+///////////////////////////////////////////////////////////////////////////////
+// reduced rank regression  y = B A x,  A: H x M,  B: N x H,  E[xx^T] = I
+// K(A,B) = || BA - B*A* ||_F^2,  true B*A* = diag(1,..,1,0..) of rank r.
+// Coordinates are shifted so the true point (A*,B*) is the origin.
+
+proc rrrSetup(int M, int N, int H, int r)
+"USAGE:  rrrSetup(M,N,H,r); r <= min(M,N,H)
+RETURN: ring with exported ideal I (entries of BA - B*A*); see rrrArc
+"
+{
+  ring R = 0, (a(1..H*M), b(1..N*H)), dp;
+  matrix A[H][M]; matrix B[N][H]; matrix As[H][M]; matrix Bs[N][H];
+  int i, j;
+  for (i = 1; i <= r; i++) { As[i,i] = 1; Bs[i,i] = 1; }
+  for (i = 1; i <= H; i++) { for (j = 1; j <= M; j++) { A[i,j] = As[i,j] + var((i-1)*M + j); } }
+  for (i = 1; i <= N; i++) { for (j = 1; j <= H; j++) { B[i,j] = Bs[i,j] + var(H*M + (i-1)*H + j); } }
+  matrix D = B * A - Bs * As;
+  ideal I = simplify(ideal(D), 2);
+  export(I);
+
+  return(R);
+}
+
+proc rrrArc(int M, int N, int H, int r)
+"USAGE:  rrrArc(M,N,H,r)
+RETURN: string: a real arc t -> (a(t), b(t)) in the coordinates of rrrSetup,
+        with arc(0) = true point, through generic points of a top-dimensional
+        rank stratum of the reduced (M-r, N-r, H-r) model:
+        A = [I_r 0; 0 t*A0'], B = [I_r 0; 0 t*B0'], B0'A0' = 0,
+        A0' = [I_k 0;0 0] (k maximising the stratum dimension), B0' = [0 | random]
+"
+{
+  int i, j;
+  int nv = H*M + N*H;
+  // ---- witness arc in the lower (M-r, N-r, H-r) block ----
+  int Mp = M - r; int Np = N - r; int Hp = H - r;
+  int kmax = Hp; if (Mp < kmax) { kmax = Mp; }
+  int k, kbest, dbest; dbest = -1;
+  for (k = 0; k <= kmax; k++)
+  {
+    int dk = k*(Hp + Mp - k) + Np*(Hp - k);
+    if (dk > dbest) { dbest = dk; kbest = k; }
+    kill dk;
+  }
+  list e; for (i = 1; i <= nv; i++) { e[i] = "0"; }
+  for (i = 1; i <= kbest; i++) { e[(r+i-1)*M + (r+i)] = "t"; }        // A0' = [I_k 0;0 0]
+  system("random", 12345);
+  for (i = 1; i <= Np; i++)                                           // B0' = [0 | random]
+  {
+    for (j = kbest + 1; j <= Hp; j++) { e[H*M + (r+i-1)*H + (r+j)] = string(random(1, 9)) + "*t"; }
+  }
+  string arc = e[1];
+  for (i = 2; i <= size(e); i++) { arc = arc + "," + e[i]; }
+  return(arc);
+}
+
+proc aoyagiRRR(int M, int N, int H, int r)
+"USAGE:  aoyagiRRR(M,N,H,r)
+RETURN: list(lambda, m): Aoyagi & Watanabe, Neural Networks 18 (2005) 924-933
+"
+{
+  number lam; int m = 1;
+  if (M + H < N + r) { lam = H*M - H*r + N*r; lam = lam / 2; }
+  else { if (N + H < M + r) { lam = H*N - H*r + M*r; lam = lam / 2; }
+  else { if (M + N < H + r) { lam = M*N; lam = lam / 2; }
+  else
+  {
+    lam = 2*(H + r)*(M + N) - (M - N)^2 - (H + r)^2;
+    if ((M + H + N + r) mod 2 == 1) { lam = lam + 1; m = 2; }
+    lam = lam / 8;
+  }}}
+  return(list(lam, m));
+}

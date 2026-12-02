@@ -1,0 +1,69 @@
+xiangze@xiangze-Z590-S01:~/work/math/ResolveSingular$ python3 -m exp.cnn_sweep --depths 1,2,3 --acts relu,tanh --orders 1,2,3 --losses both     --size 8 --channels 2 --kernel 2 --hidden 4 --n-data 8     --params conv --max-vars 10     --seeds 0,1,2,3 --fit-min 0.95 --timeout 600     --cache runs/cache --out runs/
+cnn_d123.json
+===== 数層 CNN の学習解における RLCT =====
+  画像 2x8x8, conv ch=2, kernel=2, hidden=4, 動かす変数=conv
+  RLCT のデータ点 8 本, zero_tol=0.01, max_denominator=16
+  24 ケース, 1 ケース 600s まで
+
+  cla  relu n=-  depth=1  lambda=4      m=1  par=416 var=10  gens=8   free=2   gauge=0  reg=8   core=0  fit=1.00 63.54s
+  cla  relu n=-  depth=2  lambda=2      m=1  par=114 var=10  gens=8   free=6   gauge=0  reg=4   core=0  fit=1.00 19.54s
+  cla  relu n=-  depth=3  lambda=4      m=1  par=68  var=10  gens=8   free=2   gauge=0  reg=8   core=0  fit=1.00(seed 1) 111.77s
+  cla  tanh n=1  depth=1  lambda=4      m=1  par=416 var=10  gens=8   free=2   gauge=0  reg=8   core=0  fit=1.00 15.19s
+  cla  tanh n=2  depth=1  timeout   (600.0s)
+  cla  tanh n=3  depth=1  timeout   (600.0s)
+  cla  tanh n=1  depth=2  lambda=4      m=1  par=114 var=10  gens=8   free=2   gauge=0  reg=8   core=0  fit=1.00 35.89s
+  cla  tanh n=2  depth=2  timeout   (600.0s)
+  cla  tanh n=3  depth=2  timeout   (600.0s)
+  cla  tanh n=1  depth=3  lambda=4      m=1  par=68  var=10  gens=8   free=2   gauge=0  reg=8   core=0  fit=1.00 403.41s
+  cla  tanh n=2  depth=3  crash     (398.83s)
+  cla  tanh n=3  depth=3  timeout   (600.0s)
+  reg  relu n=-  depth=1  lambda=4      m=1  par=411 var=10  gens=8   free=2   gauge=0  reg=8   core=0  fit=1.00 57.78s
+  reg  relu n=-  depth=2  lambda=7/2    m=1  par=109 var=10  gens=8   free=3   gauge=0  reg=7   core=0  fit=0.97 98.84s
+  reg  relu n=-  depth=3  lambda=2      m=1  par=63  var=10  gens=8   free=6   gauge=0  reg=4   core=0  fit=0.71(seed 0) 103.12s
+  reg  tanh n=1  depth=1  lambda=4      m=1  par=411 var=10  gens=8   free=2   gauge=0  reg=8   core=0  fit=1.00 14.36s
+  reg  tanh n=2  depth=1  error    ValueError: Exceeds the limit (4300) for integer string conversion; use sys.set_int_max_str_digits() to increase (594.54s)
+  reg  tanh n=3  depth=1  timeout   (600.0s)
+  reg  tanh n=1  depth=2  timeout   (600.0s)
+  reg  tanh n=2  depth=2  timeout   (600.0s)
+  reg  tanh n=1  depth=3  lambda=4      m=1  par=63  var=10  gens=8   free=2   gauge=0  reg=8   core=0  fit=0.98 391.07s
+  reg  tanh n=2  depth=3  crash     (397.35s)
+  reg  tanh n=3  depth=3  timeout   (600.0s)
+
+===== まとめ =====
+
+--- classification : lambda (行=層数, 列=活性化/次数) ---
+  depth |       relu |   tanh n=1 |   tanh n=2 |   tanh n=3 |
+  -----------------------------------------------------------
+  1     |          4 |          4 |    timeout |    timeout |
+  2     |          2 |          4 |    timeout |    timeout |
+  3     |          4 |          4 |      crash |    timeout |
+
+--- regression : lambda (行=層数, 列=活性化/次数) ---
+  depth |       relu |   tanh n=1 |   tanh n=2 |   tanh n=3 |
+  -----------------------------------------------------------
+  1     |          4 |          4 |      error |    timeout |
+  2     |        7/2 |    timeout |    timeout |    timeout |
+  3     |          2 |          4 |      crash |    timeout |
+
+--- tanh の打ち切り次数について ---
+  classification depth=1: n=1: 4  -> 1 次数しか解けていないので判定できません
+  classification depth=2: n=1: 4  -> 1 次数しか解けていないので判定できません
+  classification depth=3: n=1: 4  -> 1 次数しか解けていないので判定できません
+  regression depth=1: n=1: 4  -> 1 次数しか解けていないので判定できません
+  regression depth=3: n=1: 4  -> 1 次数しか解けていないので判定できません
+
+
+  --- 層数について ---
+  classification relu: d=1: 4, d=2: 2, d=3: 4  -> 単調ではない
+  classification tanh n=1: d=1: 4, d=2: 4, d=3: 4  -> 層数を変えても lambda は同じ
+  regression relu: d=1: 4, d=2: 7/2, d=3: 2  -> 層数とともに単調に減少
+  regression tanh n=1: d=1: 4, d=3: 4  -> 層数を変えても lambda は同じ
+
+[注意] 種を振り直しても学習しきれなかったケースがあります。θ* が良い解でないので lambda は「その点の」値でしかなく、**層数の比較には使えません**:
+    regression relu depth=3  fit=0.71 (4 種試行)
+
+[注意] 既定の種では学習できず、別の種を使ったケース:
+    classification relu depth=3  seed=1 (2 種目)
+
+[注意] ReLU と tanh は別のモデルなので lambda を直接比べる意味はありません。層数と次数の**動き**だけが比較対象です。
+[注意] θ* がセル境界に乗っている場合、錐への制限をしていないのでlambda は下界です。部分空間に制限した場合も下界です。

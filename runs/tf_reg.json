@@ -1,0 +1,46 @@
+[
+ {
+  "order": 1,
+  "n_params": 20,
+  "n_gens": 4,
+  "n_sym": 4,
+  "max_terms": 155,
+  "build_s": 0.41,
+  "status": "ok",
+  "rlct": "2",
+  "mult": 1,
+  "free": 13,
+  "gauge": 3,
+  "regular": 4,
+  "core": 0,
+  "core_route": "empty",
+  "lam_regular": "2",
+  "lam_core": "0",
+  "phases": {
+   "eliminate_regular": 1.02
+  },
+  "wall": 2.09
+ },
+ {
+  "order": 2,
+  "n_params": 20,
+  "n_gens": 4,
+  "n_sym": 4,
+  "max_terms": 988,
+  "build_s": 3.59,
+  "status": "ok",
+  "rlct": "2",
+  "mult": 1,
+  "free": 13,
+  "gauge": 3,
+  "regular": 4,
+  "core": 0,
+  "core_route": "empty",
+  "lam_regular": "2",
+  "lam_core": "0",
+  "phases": {
+   "eliminate_regular": 29.55
+  },
+  "wall": 48.36
+ }
+]

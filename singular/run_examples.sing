@@ -1,0 +1,74 @@
+// run_examples.sing  --  Singular -q run_examples.sing
+LIB "rlct_filter.lib";
+option(noredefine);
+
+//////////////////////////////////////////////////////////////////////////////
+"################ A. sanity checks (hypersurfaces / small lci) ##########";
+
+ring R2 = 0, (x, y), dp;
+"### A1. cusp K = (x^2+y^3)^2 : expect lct = 5/6 < c = 1 (lambda = 5/12)";
+list r1 = rlctFilter(ideal(x^2 + y^3), "t^3, -t^2");
+
+ring R3 = 0, (x, y, z), dp;
+"";
+"### A2. A2 surface K = (x^2+y^3+z^2)^2 : expect lambda = 1/2, m = 1";
+list r2 = rlctFilter(ideal(x^2 + y^3 + z^2), "t^3, -t^2, 0");
+
+"";
+"### A3. K = (x^2+y^2+z^2)^2 : complex lct = 1 = c, but real points isolated";
+"###     (true real lambda = 3/4); no real arc exists";
+list r3 = rlctFilter(ideal(x^2 + y^2 + z^2), "");
+
+"";
+"### A4. lci codim 2, I = (xy, z): two crossing lines, not normal";
+"###     expect lct = 2 = c, lambda = 1, m undetermined (true m = 2)";
+list r4 = rlctFilter(ideal(x*y, z), "t, 0, 0");
+
+//////////////////////////////////////////////////////////////////////////////
+"";
+"################ B. reduced rank regression / 2-layer linear net ########";
+"###  model y = BAx, A: HxM, B: NxH, true rank r, K = ||BA - B*A*||^2";
+
+proc runRRR(int M, int N, int H, int r, int maxLctVars)
+{
+  def S = rrrSetup(M, N, H, r); setring S;
+  "";
+  "### (M,N,H,r) = (" + string(M) + "," + string(N) + "," + string(H) + "," + string(r) + ")";
+  string arc = rrrArc(M, N, H, r);
+  list res = rlctFilter(I, arc, maxLctVars);
+  list ao = aoyagiRRR(M, N, H, r);
+  "   Aoyagi-Watanabe: lambda = " + string(ao[1]) + ", m = " + string(ao[2])
+    + "   |  c/2 = " + string(res[2]) + ", #top comps = " + string(res[5])
+    + "   |  c/2 == lambda_AW : " + string(res[2] == ao[1]);
+  int match = (res[2] == ao[1]);
+  return(list(M, N, H, r, string(res[2]), res[5], string(ao[1]), ao[2], match));
+}
+
+ring Q = 0, (dummy), dp;
+list cases =
+  // last entry = maxLctVars: generic-product lct only if nvars <= this
+  // (4 variables already stalls bfct; non-lci cases above it stay "inconclusive")
+  list(1,1,1,0, 3), list(2,1,1,0, 3), list(1,2,1,0, 3), list(1,1,3,0, 0),
+  list(2,2,1,0, 3), list(3,3,1,0, 0), list(1,3,2,0, 0), list(2,2,2,0, 0),
+  list(2,3,2,0, 0), list(3,3,2,0, 0),
+  list(2,2,1,1, 0), list(2,2,2,1, 0), list(3,3,2,1, 0), list(3,2,2,1, 0);
+list table; int ii;
+for (ii = 1; ii <= size(cases); ii++)
+{
+  list cs = cases[ii];
+  table[ii] = runRRR(cs[1], cs[2], cs[3], cs[4], cs[5]);
+  kill cs;
+}
+
+"";
+"################ C. summary ################################################";
+"  (M,N,H,r) | c/2   #top | lambda_AW  m_AW | match";
+for (ii = 1; ii <= size(table); ii++)
+{
+  list T = table[ii];
+  "  (" + string(T[1]) + "," + string(T[2]) + "," + string(T[3]) + "," + string(T[4]) + ")   | "
+    + string(T[5]) + "   " + string(T[6]) + "    | " + string(T[7]) + "   " + string(T[8])
+    + "    | " + string(T[9]);
+  kill T;
+}
+quit;

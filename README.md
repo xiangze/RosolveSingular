@@ -3,10 +3,13 @@
 Resolution of singularities for computing real log canonical thresholds (RLCT),
 with machine-checked certificates and a regression-test harness.
 
-- 日本語ドキュメント: [DOCUMENTATION.ja.md](DOCUMENTATION.ja.md)
-- English documentation: [DOCUMENTATION.en.md](DOCUMENTATION.en.md)
-- 構成と階層化の経緯: [REORG_PLAN.ja.md](REORG_PLAN.ja.md)
-- 高速化の調査: [SPEEDUP_SURVEY.ja.md](SPEEDUP_SURVEY.ja.md)
+- 日本語ドキュメント: [DOCUMENTATION.ja.md](doc/DOCUMENTATION.ja.md)
+- English documentation: [DOCUMENTATION.en.md](doc/DOCUMENTATION.en.md)
+- 構成と階層化の経緯: [REORG_PLAN.ja.md](doc/REORG_PLAN.ja.md)
+- 高速化の調査: [SPEEDUP_SURVEY.ja.md](doc/SPEEDUP_SURVEY.ja.md)
+- ガード・ケース・オラクル・回帰テスト[README_bench.md](doc/README_bench.md)
+- デバッグ、検証用ハーネス[README.harness.ja.md](doc/README.harness.ja.md)
+- 参照値がないNNの検算方法と試行錯誤[verification-without-reference.md](doc/verification-without-reference.md)
 
 ## インストール
 

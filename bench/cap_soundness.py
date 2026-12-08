@@ -20,8 +20,6 @@ from typing import Dict, List
 
 import numpy as np
 import sympy as sp
-REPO = "/home/claude/repo/rs"
-sys.path.insert(0, REPO)
 
 from exp._harness_paths import apply_cap, core_cap
 
@@ -35,7 +33,6 @@ def disable_broken_pulp() -> None:
 
 
 def _worker(payload, q):
-    sys.path.insert(0, REPO)
     t0 = time.time()
     try:
         import numpy as _np

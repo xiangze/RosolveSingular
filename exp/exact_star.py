@@ -25,8 +25,6 @@ import sys
 import numpy as np
 import sympy as sp
 
-REPO = "/home/claude/repo/rs"
-sys.path.insert(0, REPO)
 
 MAX_DEN = 10 ** 6
 ZERO_TOL = 1e-8

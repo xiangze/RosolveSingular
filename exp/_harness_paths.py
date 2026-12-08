@@ -33,6 +33,8 @@ from typing import Any
 _CANDIDATES: list[tuple[str, list[str], list[str]]] = [
     # --- 確定 ---------------------------------------------------------
     ("torch_local_rlct", ["rlct.models.torch_rlct"], ["torch_local_rlct"]),
+    ("fiber_ideal_from_torch", ["rlct.models.torch_rlct"],
+     ["fiber_ideal_from_torch"]),
     ("core_cap", ["rlct.closers.core_cap"], ["core_cap"]),
     ("apply_cap", ["rlct.closers.core_cap"], ["apply_cap"]),
     ("lambda_dln_strata", ["rlct.closers.strata_closer"],
@@ -105,6 +107,49 @@ def check(verbose: bool = True) -> bool:
             ok = False
             print(f"  X {name:<24} {e}")
     return ok
+
+
+class _LCFilter:
+    """旧 `lc_filter` モジュールの名前空間シム (`lc_filter.lc_bounds(...)`)。"""
+
+    def __getattr__(self, name: str) -> Any:
+        import importlib
+        for mod in ("rlct.closers.lc_filter", "lc_filter"):
+            try:
+                m = importlib.import_module(mod)
+            except ImportError:
+                continue
+            if hasattr(m, name):
+                return getattr(m, name)
+        raise ImportError(f"lc_filter.{name} が見つかりません")
+
+
+lc_filter = _LCFilter()
+
+
+class _NNRlct:
+    """旧 `nn_rlct` モジュールの名前空間シム。
+
+    `core_probe.py` が縮約の内部関数 (`_linear_reduce`, `_gauge_fix`,
+    `_eliminate_regular`) を直接呼ぶため。解消の前段だけを走らせて
+    core の g と rank J(0) を取るのに使う。
+    """
+
+    def __getattr__(self, name: str) -> Any:
+        import importlib
+        for mod in ("rlct.models.nn_rlct", "nn_rlct"):
+            try:
+                m = importlib.import_module(mod)
+            except ImportError:
+                continue
+            if hasattr(m, name):
+                return getattr(m, name)
+        raise ImportError(
+            f"nn_rlct.{name} が見つかりません。試した候補: "
+            f"rlct.models.nn_rlct, nn_rlct")
+
+
+nn_rlct = _NNRlct()
 
 
 class _StageDLN:

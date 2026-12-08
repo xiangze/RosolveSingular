@@ -88,7 +88,7 @@ def dump_core(case, seed, N, H, M, n_data, timeout=900) -> Dict:
 def interrogate(core_gens_srepr, core_vars_names, lam_core) -> Dict:
     """6 変数の core を、健全な上下界と証明付きの値で尋問する。"""
     sys.path.insert(0, REPO)
-    import lc_filter
+    from exp._harness_paths import lc_filter
     from exp._harness_paths import rlct_certified
 
     V = [sp.Symbol(n) for n in core_vars_names]

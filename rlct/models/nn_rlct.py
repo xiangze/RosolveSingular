@@ -120,7 +120,7 @@ class LocalRLCT:
     resolution: Optional[Resolution] = None
     core_route: str = ""      # 'resolve' | 'newton' | 'empty'
     notes: List[str] = field(default_factory=list)
-
+    print("LocalRLCT")
     def report(self) -> str:
         L = []
         L.append("############ 局所 RLCT ############")
@@ -244,9 +244,10 @@ def _linear_reduce(gens: Sequence[sp.Expr], vars_=None) -> List[sp.Expr]:
             continue
         # 実測では Poly.from_dict().as_expr() より手で積み上げるほうが
         # 速かった (expr_from_dict がプロファイル上で最も重い)。
-        e = sp.Integer(0)
-        for m, v in d.items():
-            e += v * sp.prod([x ** k for x, k in zip(vars_, m) if k])
+        e = sp.Poly.from_dict(d, *vars_).as_expr()
+        # e = sp.Integer(0)
+        # for m, v in d.items():
+        #     e += v * sp.prod([x ** k for x, k in zip(vars_, m) if k])
         out.append(e)
     return out
 
@@ -447,6 +448,51 @@ def _eliminate_regular(gens, variables, verbose=False):
 # ----------------------------------------------------------------------
 # 一般のモデル用のエントリポイント
 # ----------------------------------------------------------------------
+def _drop_unit_factors_ideal(gens, variables, *, notes=None, max_terms=4000):
+    """各生成元から原点で消えない因子 (局所環の単元) を落とす。
+
+    なぜ必要か (2026-12-02)
+    ----------------------
+    H=(3,3,3) k=1 の DLN では core の生成元がこうなっていた:
+
+        g1 = 20 * (u-2, 原点で -2) * (11項, 原点で -78) * (60項, 次数 2..4)
+
+    括弧の前二つは原点で非零なので**局所環の単元**であり、局所イデアルを
+    変えずに割れる (lambda は局所イデアルの不変量なので**近似ではなく厳密**)。
+    落とさないと解消器に 974 項・次数 7 の多項式が渡り、`sympy` が
+    `multinomial_coefficients(976, 3)` を確保しようとして MemoryError になる
+    (`--max-depth` を下げても同じ場所で落ちる)。落とすと 60 項・次数 4 で
+    解消が 10.7 秒で通る。
+
+    `resolve_singularity._cached_factor_list` は `max_terms=80` で諦めるため、
+    単一多項式の経路でもこの因数分解は行われない。イデアルを受けた直後の
+    ここで落とすのが正しい場所である。
+    """
+    at0 = {v: 0 for v in variables}
+    out, dropped = [], 0
+    for g in gens:
+        ge = sp.expand(g)
+        if ge == 0:
+            continue
+        nt = len(ge.args) if ge.is_Add else 1
+        if nt > max_terms:
+            out.append(ge)                      # 大きすぎる式は触らない
+            continue
+        try:
+            _c, facs = sp.factor_list(ge)
+        except Exception:                       # noqa: BLE001
+            out.append(ge)
+            continue
+        keep = [(f, e) for f, e in facs if sp.expand(f).subs(at0) == 0]
+        if not keep or len(keep) == len(facs):
+            out.append(ge)
+            continue
+        out.append(sp.expand(sp.prod([f ** e for f, e in keep])))
+        dropped += len(facs) - len(keep)
+    if dropped and notes is not None:
+        notes.append(f"core の生成元から単元因子 {dropped} 個を落としました "
+                     f"(局所イデアルは不変なので lambda は厳密に保たれます)。")
+    return out
 def local_rlct_from_ideal(
     generators: Sequence[sp.Expr],
     variables: Sequence[sp.Symbol],
@@ -474,7 +520,7 @@ def local_rlct_from_ideal(
     variables = list(variables)
     n0 = len(variables)
     notes: List[str] = []
-
+    print("local_rlct_from_ideal")
     # --- 深層線形網の閉形式オラクル -----------------------------------
     # 構造を壊す簡約の前、生成元がそのままの段階で試す。
     if dln_oracle or dln_hint is not None:
@@ -549,6 +595,9 @@ def local_rlct_from_ideal(
         core_gens, core_vars, regular = _eliminate_regular(
             gens, variables, verbose=verbose)
         core_gens = _linear_reduce(core_gens, core_vars)
+    # 原点で消えない因子 (局所環の単元) を落とす。局所イデアルは不変。
+    core_gens = _drop_unit_factors_ideal(core_gens, core_vars, notes=notes)
+    core_gens = _linear_reduce(core_gens, core_vars)
     lam_reg = sp.Rational(len(regular), 2)
 
     # 消去で使われなくなった変数を整理
@@ -626,6 +675,21 @@ def local_rlct_from_ideal(
             try:
                 with _timed("resolve"):
                     resolution = resolve_singularities(K, core_vars, **kwargs)
+                # 解消器自身の警告を呼び出し側に伝える (2026-12-02 に追加)。
+                # これまで `Resolution.warnings` は捨てられていたので、
+                # 「recenter=False なので lambda を過大評価している可能性がある」
+                # 「prune='ties' なので m は下限の可能性がある」
+                # 「引き戻しの恒等式が成立しない chart がある」といった
+                # **解消器が自分で出していた警告が一切見えなかった。**
+                for _w in (getattr(resolution, "warnings", None) or []):
+                    notes.append(f"解消器の警告: {_w}")
+                _unver = [c.name for c in getattr(resolution, "charts", [])
+                          if "unverified" in str(getattr(c, "status", ""))]
+                if _unver:
+                    notes.append(
+                        "** 引き戻しの恒等式 f(phi(y)) = y^k * unit * f_rest が"
+                        f" 成立しない chart があります: {_unver[:3]}。"
+                        " lambda_core は信用できません。 **")
                 lam_core, m_core = resolution.rlct, resolution.multiplicity
                 core_route = "resolve"
             except ResolutionFailure:

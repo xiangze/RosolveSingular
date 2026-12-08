@@ -707,7 +707,7 @@ def torch_local_rlct(
         residual_tol=residual_tol)
     meta = data["meta"]
     build, bnd = meta["build"], meta["boundary"]
-
+    print("[info] theta* の局所 RLCT を計算します。境界ユニットが ")
     if not bnd:
         assigns = [()]
     elif boundary == "active":

@@ -25,8 +25,6 @@ from __future__ import annotations
 import sys
 import numpy as np
 
-REPO = "/home/claude/repo/rs"
-sys.path.insert(0, REPO)
 
 
 def param_jacobian_rank(model, X):

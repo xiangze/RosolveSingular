@@ -719,6 +719,47 @@ def _chart_upper_bound(k: Sequence[int], p: sp.Poly, h: Sequence[int],
 # ----------------------------------------------------------------------
 # chart ごとのニュートン高速パス (Varchenko の定理)
 # ----------------------------------------------------------------------
+def _verify_chart_identity(f, ch: "Chart", *, max_terms: int = 20000):
+    r"""chart を「解消済み」と宣言する直前に、引き戻しの恒等式を代入で検証する。
+
+    解消の定義から、どの chart でも次が厳密に成り立たなければならない。
+
+        f(phi(y))  ==  y^k * unit * f_rest(y)
+
+    `Chart.identity()` が右辺を組み立てるので、左辺を `phi` の代入で作って
+    差が 0 かを記号で確かめるだけでよい。**これは chart の帳簿 (`k`, `h`,
+    `phi`, `unit`) が本当に対応しているかの検査**であり、値が正しいかの検査
+    ではない (値は探索が十分かに依る)。
+
+    なぜ入れたか (2026-12-02)
+    ------------------------
+    同じ core を線形座標変換しただけで λ が 3 と 2 に割れる現象について、
+    原因が「帳簿のバグ」なのか「探索の不足」なのかを切り分ける必要があった。
+    両方の chart がこの検証を通ったので、**帳簿は正しく、過大評価は
+    枝刈り / `recenter=False` / `max_depth` 側にある**と確定した。
+    検証を常時入れておけば、将来この種の取り違えを繰り返さない。
+
+    返り値
+    ------
+    True   恒等式が成立した
+    False  **成立しなかった — この chart の値は信用できない**
+    None   f が大きすぎるので検証しなかった (max_terms 超)
+    """
+    try:
+        fe = sp.expand(f)
+        nt = len(fe.args) if fe.is_Add else 1
+        if nt > max_terms:
+            return None
+        lhs = sp.expand(fe.subs(dict(ch.phi), simultaneous=True))
+        rhs = sp.expand(ch.identity())
+        d = sp.expand(lhs - rhs)
+        if d == 0:
+            return True
+        return bool(sp.simplify(d) == 0)
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
 def _chart_newton_close(k: Sequence[int], p: sp.Poly, h: Sequence[int],
                         gens: Sequence[sp.Symbol], *, backend: str,
                         timeout_ms: int, cache: dict):
@@ -1102,6 +1143,8 @@ def resolve_singularities(
     product_split: bool = True,
     lower_bound=None,
     use_cache: bool = True,
+    verify_charts: bool = True,
+    verify_max_terms: int = 20000,
     verbose: bool = False,
 ) -> Resolution:
     """多項式 f の原点における特異点をブローアップの反復で解消する。
@@ -1399,6 +1442,16 @@ def resolve_singularities(
                 ch.closed = (lam_c, m_c if m_c else 1, "cache")
                 ch.resolved = True
                 ch.status = "resolved(cache)"
+                if verify_charts:
+                    _vok = _verify_chart_identity(
+                        f, ch, max_terms=verify_max_terms)
+                    if _vok is False:
+                        ch.status = "resolved(cache)-unverified"
+                        warnings.append(
+                            f"{ch.name}: 引き戻しの恒等式 "
+                            "f(phi(y)) = y^k * unit * f_rest が成立しません。"
+                            "この chart の値 (lambda) は信用できません。")
+
                 ch.note = f"キャッシュ: lambda={lam_c}, m={m_c}"
                 ch.steps.append(
                     Step("cache", f"既知の局所データ -> lambda = {lam_c}",
@@ -1433,6 +1486,16 @@ def resolve_singularities(
                 ch.closed = (lam_c, m_c, "newton")
                 ch.resolved = True
                 ch.status = "resolved(newton)"
+                if verify_charts:
+                    _vok = _verify_chart_identity(
+                        f, ch, max_terms=verify_max_terms)
+                    if _vok is False:
+                        ch.status = "resolved(newton)-unverified"
+                        warnings.append(
+                            f"{ch.name}: 引き戻しの恒等式 "
+                            "f(phi(y)) = y^k * unit * f_rest が成立しません。"
+                            "この chart の値 (lambda) は信用できません。")
+
                 ch.note = f"Newton 非退化: lambda={lam_c}, m={m_c}"
                 ch.steps.append(
                     Step("newton", f"ニュートン非退化 -> lambda = {lam_c} (厳密)",
@@ -1465,6 +1528,16 @@ def resolve_singularities(
                 ch.closed = (lam_c, m_c, "product")
                 ch.resolved = True
                 ch.status = "resolved(product)"
+                if verify_charts:
+                    _vok = _verify_chart_identity(
+                        f, ch, max_terms=verify_max_terms)
+                    if _vok is False:
+                        ch.status = "resolved(product)-unverified"
+                        warnings.append(
+                            f"{ch.name}: 引き戻しの恒等式 "
+                            "f(phi(y)) = y^k * unit * f_rest が成立しません。"
+                            "この chart の値 (lambda) は信用できません。")
+
                 ch.note = f"変数が互いに素な因子の積: lambda={lam_c}, m={m_c}"
                 ch.steps.append(
                     Step("product", f"互いに素な因子に分解 -> lambda = {lam_c}",
@@ -1501,6 +1574,19 @@ def resolve_singularities(
         if unit and not recentered:
             ch.resolved = True
             ch.status = "resolved"
+            if verify_charts:
+                _vok = _verify_chart_identity(
+                    f, ch, max_terms=verify_max_terms)
+                if _vok is False:
+                    ch.status = "resolved-unverified"
+                    warnings.append(
+                        f"{ch.name}: 引き戻しの恒等式 "
+                        "f(phi(y)) = y^k * unit * f_rest が成立しません。"
+                        "この chart の値 (lambda) は信用できません。")
+                elif _vok is None:
+                    warnings.append(
+                        f"{ch.name}: f が大きすぎるので引き戻しの恒等式を"
+                        "検証しませんでした (verify_max_terms 超)。")
             done.append(ch)
             lam_c, m_c = ch.local_rlct()
             if lam_c is not sp.oo:
@@ -1711,11 +1797,25 @@ def resolve_singularities(
             "prune='ties': 同値の部分木を枝刈りしました。lambda は正しいですが、"
             "位数 m は下限 (真の値以下) の可能性があります。"
         )
-    if not recenter:
-        warnings.append(
-            "recenter=False: 例外因子上の原点以外に非正規交差点が残る場合、"
-            "lambda を過大評価している可能性があります。"
-        )
+    # recenter は `recenter and n <= recenter_max_vars` で門前払いされるので、
+    # フラグだけ見た警告では「True にしたのに探索が一度も走っていない」場合を
+    # 取りこぼす。2026-12-02 にこれで誤読したため、実際に適用可能だったかを見る。
+    _rc_gated = bool(recenter) and n > recenter_max_vars
+    if (not recenter) or _rc_gated:
+        if _rc_gated:
+            warnings.append(
+                f"recenter=True ですが変数 {n} 本が recenter_max_vars="
+                f"{recenter_max_vars} を超えるため、**原点以外の中心の付け替えは"
+                "一度も実行されていません**。例外因子上の原点以外に非正規交差点"
+                "が残る場合、lambda を過大評価している可能性があります。"
+                " recenter_max_vars を上げてください。"
+            )
+        else:
+            warnings.append(
+                "recenter=False: 例外因子上の原点以外に非正規交差点が残る場合、"
+                "lambda を過大評価している可能性があります。"
+            )
+
 
     return Resolution(
         f=sp.expand(f),

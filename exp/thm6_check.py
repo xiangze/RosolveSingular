@@ -58,9 +58,6 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import sympy as sp
 
-REPO = os.environ.get("RS_REPO", "/home/claude/repo/rs")
-if REPO not in sys.path:
-    sys.path.insert(0, REPO)
 
 
 def disable_broken_pulp() -> None:

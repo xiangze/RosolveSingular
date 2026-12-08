@@ -297,7 +297,7 @@ def _gauge_fix(symmetry_vectors, variables):
     return pivot_vars, list(pivots[:used_rows])
 
 
-def _regular_candidates(gens, variables):
+def _regular_candidates(gens, variables, *, order="orig"):
     """原点で正則な (生成元, 変数) の候補を、安い順に並べて返す。
 
     g = A*v + B (A, B は v を含まない) と書け、**A が原点で非零**なら、
@@ -340,8 +340,54 @@ def _regular_candidates(gens, variables):
             nb = 1 if B.is_number else len(sp.Add.make_args(B))
             out.append(((0 if A.is_number else 1, na * nb, na + nb), gi, v, A, B))
     out.sort(key=lambda t: t[0])
+    if order == "cheap":
+        return _reorder_cheap(out, gens, variables)
     return out
 
+
+def _estimate_blowup(polys, gi, v, idx, na, nb):
+    """_pseudo_substitute が作る式の項数の見積もり。
+
+    A^d h(-B/A) = sum_e c_e (-B)^e A^(d-e)   (d = deg_v h)
+
+    なので h の v-次数 e の単項式は ~ nb^e * na^(d-e) 項に膨らむ。A が定数なら
+    na = 1 で膨張しない。本体の score はこの指数 d を見ていないので、
+    order="cheap" のときだけこれで並べ替える。log で評価して桁溢れを避ける。
+    """
+    import math
+    j = idx[v]
+    lna, lnb = math.log(max(na, 1)), math.log(max(nb, 1))
+    tot = 0.0
+    for hj, P in enumerate(polys):
+        if hj == gi or P is None:
+            continue
+        monoms = P.monoms()
+        d = max((m[j] for m in monoms), default=0)
+        for m in monoms:
+            e = m[j]
+            tot += math.exp(min(e * lnb + (d - e) * lna, 60.0))
+    return tot
+
+
+def _reorder_cheap(cands, gens, variables):
+    """_regular_candidates の出力を、膨張の見積もりが小さい順に並べ替える。
+
+    候補集合は変えない (= 値の正しさに影響しない)。順序だけを変える。
+    """
+    idx = {v: i for i, v in enumerate(variables)}
+    polys = []
+    for g in gens:
+        try:
+            polys.append(sp.Poly(g, *variables))
+        except sp.PolynomialError:
+            polys.append(None)
+    out = []
+    for _score, gi, v, A, B in cands:
+        na = 1 if A.is_number else len(sp.Add.make_args(A))
+        nb = 1 if B.is_number else len(sp.Add.make_args(B))
+        out.append((_estimate_blowup(polys, gi, v, idx, na, nb), gi, v, A, B))
+    out.sort(key=lambda t: t[0])
+    return out
 
 def _pseudo_substitute(h, v, A, B, variables):
     """v = -B/A を h に代入し、分母を払った多項式 (擬剰余) を返す。
@@ -399,7 +445,7 @@ def _pseudo_substitute(h, v, A, B, variables):
     return num
 
 
-def _eliminate_regular(gens, variables, verbose=False):
+def _eliminate_regular(gens, variables, verbose=False, *, pivot="orig"):
     """原点で微分が非零な生成元を使って正則方向を消去する。
 
     g = A*v + B で A(0) != 0 なら、局所環で A は単元なので v を消去でき、
@@ -415,7 +461,8 @@ def _eliminate_regular(gens, variables, verbose=False):
 
     while gens and variables:
         used = None
-        for _score, gi, v, A, B in _regular_candidates(gens, variables):
+        for _score, gi, v, A, B in _regular_candidates(
+                gens, variables, order=pivot):
             new_gens = []
             ok = True
             for hj, h in enumerate(gens):
@@ -593,6 +640,7 @@ def local_rlct_from_ideal(
     verbose: bool = False,
     dln_oracle: bool = True,
     dln_hint: Optional[Tuple[Sequence[int], int]] = None,
+    pivot: str = "orig",
     **resolve_kwargs,
 ) -> LocalRLCT:
     """fiber ideal <generators> の原点における局所 RLCT。
@@ -685,7 +733,7 @@ def local_rlct_from_ideal(
     # --- 正則方向の消去 ----------------------------------------------
     with _timed("eliminate_regular"):
         core_gens, core_vars, regular = _eliminate_regular(
-            gens, variables, verbose=verbose)
+            gens, variables, verbose=verbose, pivot=pivot)
         core_gens = _linear_reduce(core_gens, core_vars)
     # 原点で消えない因子 (局所環の単元) を落とす。局所イデアルは不変。
     core_gens = _drop_unit_factors_ideal(core_gens, core_vars, notes=notes)

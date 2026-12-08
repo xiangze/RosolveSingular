@@ -189,6 +189,18 @@ def _positive_on_octant(G: sp.Expr, ys, *, max_basis: int = 80) -> bool:
     呼び出し側は失敗を**厳密性を主張しない**側に倒す。
     """
     from .sos_cert import sos_minorant
+    # 速い十分条件: 係数が全て非負で定数項が正なら、y ≥ 0 で明らかに正。
+    # これで実際のチャートのほとんどが即決し、SOS を呼ばずに済む。
+    try:
+        P = sp.Poly(sp.expand(G), *ys)
+        coeffs = [sp.Rational(c) for c in P.coeffs()]
+        const = sp.Rational(sp.expand(G).subs({y: 0 for y in ys}))
+        if all(c >= 0 for c in coeffs) and const > 0:
+            return True
+        if all(c <= 0 for c in coeffs) and const < 0:
+            return False          # 象限で負 (正とは示せない)
+    except Exception:                                          # noqa: BLE001
+        pass
     us = sp.symbols(f"u0:{len(ys)}", real=True)
     H = sp.expand(G.subs({y: u ** 2 for y, u in zip(ys, us)},
                          simultaneous=True))

@@ -306,7 +306,24 @@ def newton_facet_normals(monoms, max_facets: int = 14):
         pts.append(A + off)
     P = np.unique(np.vstack(pts), axis=0)
     try:
-        hull = ConvexHull(P, qhull_options="Qx")
+        # 12 次元・数千点の凸包は現実的に計算できない (2026-12-08 に実機で判明)。
+        # 実機では qhull が 257,566 facets まで作った末に wide merge の精度エラー
+        # QH6347 で落ちた。手元でも 5379 点・12 次元が 400 秒で完走しない。
+        # 次元 d の凸包は最悪 O(N^{floor(d/2)}) 個の面を持つので、これは実装の
+        # 不備ではなく**規模の問題**であり、`Q12` を足しても解決しない。
+        # 大きすぎる入力では **Newton の経路を諦める**。上界が出なくなるだけで
+        # 健全性は保たれる (lambda は別経路で計算される)。
+        _hull_max_points, _hull_max_dim = 400, 8
+        if P.shape[0] > _hull_max_points or P.shape[1] > _hull_max_dim:
+            return []
+        try:
+            hull = ConvexHull(P, qhull_options="Qx")
+        except Exception:                                      # noqa: BLE001
+            # 退化した入力では wide merge を許容して再試行し、それでも駄目なら諦める
+            try:
+                hull = ConvexHull(P, qhull_options="Qx Q12")
+            except Exception:                                  # noqa: BLE001
+                return []
     except Exception:
         return None
     out = []

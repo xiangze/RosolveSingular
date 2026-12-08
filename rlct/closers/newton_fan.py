@@ -1,0 +1,630 @@
+r"""newton_fan.py — Newton 扇の細分(トーリック・チャート)による λ の**厳密値**
+
+動機
+----
+`newton_cert.newton_exact()` は τ の LP 最適重み `w` 一つで
+
+    in_w(K) − c·Q が平方和   ⟹   λ ≥ Σw/(2d) = τ   ⟹   λ = τ
+
+を示すが、`in_w(K)` が `Q > 0` の点で消えると `c > 0` は原理的に無理で
+`degenerate` を返して終わる。実物の (3,3,3) コアがまさにそれ(LP 最適重みが
+退化部分空間 `L` を含む 12 変数で 0 になる)。
+
+本モジュールは**その先**をやる。重み空間(錐)を細分し、各錐の
+**トーリック・チャート**で引き戻しを単項式化する。
+
+原理
+----
+錐 `σ` の光線 `r_1, …, r_n`(`n` = 変数の数)を行とする行列 `R` を取り、
+単項式写像
+
+    z_i = Π_j y_j^{R_{j,i}}          (det R ≠ 0)
+
+で引き戻す。すると
+
+    K(z(y)) = y^A · G(y),     A_j = min_{α ∈ mon(K)} ⟨r_j, α⟩
+
+で、**`G(0) ≠ 0`(単元)ならこのチャートは解消済み**である。ヤコビアンは
+
+    |det Dz/Dy| = |det R| · Π_j y_j^{(Σ_i R_{j,i}) − 1}
+
+なので `h_j + 1 = Σ_i R_{j,i}`、したがってこのチャートの寄与は
+
+    λ_σ = min_{j : A_j > 0} (Σ_i R_{j,i}) / A_j
+
+(`A_j = 0` の方向は縮尺されないので `ε^0` しか寄与せず、min から除く)。
+全チャートで解消できれば
+
+    **λ = min_σ λ_σ**(厳密。上界でも下界でもある)
+
+ここで重要な点が二つある。
+
+- **単模性 (det R = ±1) は要らない。** `det R ≠ 0` なら写像は有限次
+  (次数 `|det R|`)の被覆で、体積の**指数**は有限被覆で変わらない。
+  ヤコビアンの単項式も `|det R|` 倍の定数しか違わない。
+- 単元判定は「引き戻して `y^A` を括り出し `y = 0` を代入して非零か」だけで、
+  **凸包も Gröbner も要らない**。`newton_nondegenerate` が面を全列挙して
+  12 次元の凸包で詰まっていた問題が消える。
+
+細分の進め方
+------------
+標準錐 `⟨e_1, …, e_n⟩`(= 恒等チャート、ブローアップなし)から始め、
+解消できない錐を**その内部の光線で星状細分**する。星状細分は
+
+    σ = ⟨r_1, …, r_n⟩  に内部光線 w を入れて
+    σ_i = ⟨r_1, …, r̂_i, …, r_n, w⟩   (i = 1..n)
+
+で、`σ` を覆う(`cover_check` で `det ≠ 0` と覆いの必要条件を検査する)。
+入れる光線は
+
+  1. τ の LP 最適重み(ここが効くことが多い)
+  2. 失敗した錐の反例(`y^A` を括った後 `y=0` で消える方向)から作る光線
+
+の順で選ぶ。深さと錐数に上限を置き、打ち切ったら `unknown` を返す
+(「λ がその値でない」ではなく「示せなかった」)。
+
+限界(明記)
+------------
+- 細分は有限回で止める。全チャートが解消できなければ λ は確定しない。
+  その場合でも**解消できたチャートの最小は上界**として報告できる
+  (各チャートは `{K ≤ ε}` の一部を覆うので、体積の下界 = λ の上界)。
+  **下界は全チャートが揃って初めて出る。** 報告でこれを区別する。
+- 12 次元で星状細分を繰り返すと錐が指数的に増える。`max_cones` で止める。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from fractions import Fraction
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import sympy as sp
+
+from .newton_cert import tau_weights
+
+__all__ = ["Cone", "ChartCert", "FanResult", "toric_chart",
+           "subdivide_and_certify", "lambda_via_fan", "self_check"]
+
+
+# ----------------------------------------------------------------------
+
+@dataclass
+class Cone:
+    """重み空間の単体錐。光線 `rays`(n 本)の非負結合。"""
+
+    rays: List[Tuple[int, ...]]
+    depth: int = 0
+    note: str = ""
+
+    def matrix(self) -> sp.Matrix:
+        return sp.Matrix([list(r) for r in self.rays])
+
+    def interior(self) -> Tuple[int, ...]:
+        """内部の点(光線の和)。"""
+        n = len(self.rays[0])
+        return tuple(sum(r[i] for r in self.rays) for i in range(n))
+
+    def __repr__(self) -> str:
+        return f"Cone(depth={self.depth}, {self.note})"
+
+
+@dataclass
+class ChartCert:
+    cone: Cone
+    resolved: bool          # G(0) != 0 (λ_σ は**上界**として健全)
+    strict: bool = False    # 例外因子の上でも完備 (下界にも使える)
+    lam: Optional[sp.Rational] = None
+    A: Optional[Tuple[int, ...]] = None       # y^A の指数
+    hp1: Optional[Tuple[int, ...]] = None     # h_j + 1 = Σ_i R_ji
+    det: Optional[int] = None
+    reason: str = ""
+    bad_dirs: List[int] = field(default_factory=list)  # G(0)=0 を招く方向
+
+
+@dataclass
+class FanResult:
+    tau: Optional[sp.Rational] = None
+    lam: Optional[sp.Rational] = None       # 全チャート解消時の厳密値
+    upper: Optional[sp.Rational] = None     # 解消したチャートの最小 (上界)
+    exact: bool = False
+    charts: List[ChartCert] = field(default_factory=list)
+    status: str = ""                        # 'exact' | 'upper' | 'unknown'
+    reason: str = ""
+    notes: List[str] = field(default_factory=list)
+
+    def report(self) -> str:
+        L = ["######## Newton 扇の細分 (トーリック・チャート) ########"]
+        L.append(f"  τ (LP の上界) = {self.tau}")
+        ok = [c for c in self.charts if c.resolved]
+        L.append(f"  チャート {len(self.charts)} 個、解消できたもの {len(ok)} 個")
+        for c in self.charts[:24]:
+            if c.resolved:
+                L.append(f"    [深さ {c.cone.depth}] λ = {c.lam}  "
+                         f"A = {c.A}, h+1 = {c.hp1}, det = {c.det}"
+                         f"  {c.cone.note}")
+            else:
+                L.append(f"    [深さ {c.cone.depth}] **未解消**: "
+                         f"{c.reason[:56]}  {c.cone.note}")
+        if len(self.charts) > 24:
+            L.append(f"    ... 他 {len(self.charts)-24} 個")
+        if self.status == "exact":
+            L.append(f"  **λ = {self.lam} が確定**"
+                     f"(全チャート解消、上界でも下界でもある)")
+        elif self.status == "upper":
+            L.append(f"  **上界 λ ≤ {self.upper}**(未解消のチャートがあるので"
+                     f"下界は出ない)")
+        else:
+            L.append(f"  **unknown**: {self.reason}")
+        for n in self.notes:
+            L.append(f"  - {n}")
+        return "\n".join(L)
+
+
+# ----------------------------------------------------------------------
+# トーリック・チャート
+# ----------------------------------------------------------------------
+
+def _pullback(K: sp.Expr, variables, R: sp.Matrix, ys) -> sp.Expr:
+    """z_i = Π_j y_j^{R_ji} を代入する。"""
+    sub = {}
+    n = len(variables)
+    for i, v in enumerate(variables):
+        e = sp.Integer(1)
+        for j in range(R.rows):
+            p = int(R[j, i])
+            if p:
+                e *= ys[j] ** p
+        sub[v] = e
+    return sp.expand(K.subs(sub, simultaneous=True))
+
+
+def _positive_on_octant(G: sp.Expr, ys, *, max_basis: int = 80) -> bool:
+    r"""`G > 0` が閉象限 `[0,∞)^m` 全体で成り立つことを厳密に示す。
+
+    `y_i ≥ 0 ⟺ y_i = u_i²` を使うと象限上の正値性が `R^m` 全体の正値性に
+    なり、素朴な SOS が使える:
+
+        G(u²) − c が平方和 (c > 0 の有理数)   ⟹   G > 0 on [0,∞)^m
+
+    失敗は「G が象限で 0 になる」の証明ではない(SOS は十分条件)。
+    呼び出し側は失敗を**厳密性を主張しない**側に倒す。
+    """
+    from .sos_cert import sos_minorant
+    us = sp.symbols(f"u0:{len(ys)}", real=True)
+    H = sp.expand(G.subs({y: u ** 2 for y, u in zip(ys, us)},
+                         simultaneous=True))
+    if H.is_number:
+        return bool(sp.Rational(H) > 0)
+    r = sos_minorant(H, list(us), sp.Integer(1), max_basis=max_basis)
+    return bool(r.ok)
+
+
+def toric_chart(K: sp.Expr, variables, cone: Cone, *,
+                max_terms: int = 200000, strict: bool = True) -> ChartCert:
+    r"""錐 `σ` のトーリック・チャートで `K` が単項式化するかを判定する。
+
+    `K(z(y)) = y^A · G(y)` と書く。`λ_σ = min_{A_j > 0} (Σ_i R_{j,i}) / A_j`。
+
+    **判定の強さが二段ある(ここを間違えると不健全になる)。**
+
+    - `G(0) ≠ 0`: このチャートの**原点近傍**で `K ≍ y^A` なので、
+      `λ_σ` は λ の**上界**として健全(領域を一つ示したことになる)。
+    - `strict`: さらに各 `j`(`A_j > 0`)について `G|_{y_j = 0}` が
+      **閉象限で零点を持たない**ことを要求する。これが通れば例外因子の
+      上で単項式化が完備で、`λ_σ` は下界側にも使える。
+
+    `G(0) ≠ 0` だけで「厳密」と言うと**不健全**である。実測した反例:
+    `gens = [a+b]`(真値 λ = 1/2、τ = 1)では、錐 `⟨e_1,(1,1)⟩` で
+    `G = (y_0 − 1)²` となり `G(0) = 1 ≠ 0` だが `y_0 = 1, y_1 = 0` は
+    **原点に写る**点で `G` が消える。その点での局所指数は 1/2 で、
+    `G(0) ≠ 0` だけを見ると 1 を「確定」と誤って報告してしまう。
+    """
+    variables = list(variables)
+    n = len(variables)
+    R = cone.matrix()
+    if R.rows != n or R.cols != n:
+        return ChartCert(cone, False, reason=f"光線が {R.rows} 本 (n = {n} 本必要)")
+    det = R.det()
+    if det == 0:
+        return ChartCert(cone, False, reason="det R = 0 (単体錐でない)")
+    ys = sp.symbols(f"y0:{n}", positive=True)
+    F = _pullback(K, variables, R, ys)
+    if F == 0:
+        return ChartCert(cone, False, det=int(det), reason="引き戻しが 0")
+    nt = len(sp.Add.make_args(F))
+    if nt > max_terms:
+        return ChartCert(cone, False, det=int(det),
+                         reason=f"引き戻しが {nt} 項 (上限 {max_terms})")
+    P = sp.Poly(F, *ys)
+    monoms = P.monoms()
+    A = tuple(min(m[j] for m in monoms) for j in range(n))
+    # y^A を括り出す
+    G = sp.expand(F / sp.prod([ys[j] ** A[j] for j in range(n)]))
+    G0 = sp.expand(G.subs({y: 0 for y in ys}))
+    hp1 = tuple(int(sum(R[j, i] for i in range(n))) for j in range(n))
+    if G0 == 0:
+        # どの方向が原因かを報告する (G が y_j で割れる方向はもう無いので、
+        # G(0) = 0 は「定数項が無い」= すべての単項式が何かの y_j を含む)
+        PG = sp.Poly(G, *ys)
+        bad = [j for j in range(n)
+               if all(m[j] > 0 for m in PG.monoms())]
+        return ChartCert(cone, False, A=A, hp1=hp1, det=int(det),
+                         bad_dirs=bad,
+                         reason="G(0) = 0 (単元でない)。細分が必要")
+    cand = [sp.Rational(hp1[j], A[j]) for j in range(n) if A[j] > 0]
+    if not cand:
+        return ChartCert(cone, False, A=A, hp1=hp1, det=int(det),
+                         reason="A が全て 0 (K が原点で消えていない)")
+    lam = min(cand)
+    # ここまでで λ_σ は**上界**として健全。下界に使うには例外因子の上でも
+    # 単項式化が完備である必要がある。
+    strict_ok, why = True, "y^A × 単元 (原点のみ)"
+    if strict:
+        for j in range(n):
+            if A[j] <= 0:
+                continue
+            rest = [ys[t] for t in range(n) if t != j]
+            Gj = sp.expand(G.subs({ys[j]: 0}))
+            if Gj == 0:
+                strict_ok, why = False, f"G|_{{y{j}=0}} = 0"
+                break
+            if not rest:
+                if sp.Rational(Gj) <= 0:
+                    strict_ok, why = False, f"G|_{{y{j}=0}} ≤ 0"
+                    break
+                continue
+            if not _positive_on_octant(Gj, rest):
+                strict_ok = False
+                why = (f"G|_{{y{j}=0}} が閉象限で正と示せません"
+                       f" (原点以外の中心が残っている可能性)")
+                break
+        if strict_ok:
+            why = "y^A × 単元 (例外因子の上でも完備)"
+    return ChartCert(cone, True, lam=lam, A=A, hp1=hp1, det=int(det),
+                     strict=strict_ok, reason=why)
+
+
+# ----------------------------------------------------------------------
+# 星状細分
+# ----------------------------------------------------------------------
+
+def _primitive(v: Sequence[sp.Rational]) -> Tuple[int, ...]:
+    """有理ベクトルを原始整数ベクトルにする(方向は不変)。"""
+    rs = [sp.Rational(x) for x in v]
+    den = 1
+    for r in rs:
+        den = sp.ilcm(den, r.q)
+    ints = [int(r * den) for r in rs]
+    g = 0
+    for x in ints:
+        g = sp.igcd(g, abs(x))
+    if g > 1:
+        ints = [x // g for x in ints]
+    return tuple(ints)
+
+
+def star_subdivide(cone: Cone, w: Tuple[int, ...], *,
+                   note: str = "") -> List[Cone]:
+    """錐 `σ = ⟨r_1..r_n⟩` を内部光線 `w` で星状細分する。
+
+    `σ_i = ⟨r_1, …, r̂_i, …, r_n, w⟩`(i = 1..n)。`σ` を覆う。
+    `det = 0` になる面(`w` がその面上にある)は捨てる。
+    """
+    out = []
+    n = len(cone.rays)
+    for i in range(n):
+        rays = [r for k, r in enumerate(cone.rays) if k != i] + [w]
+        c = Cone(rays=rays, depth=cone.depth + 1,
+                 note=(note or f"star@{w}") + f" /{i}")
+        if c.matrix().det() != 0:
+            out.append(c)
+    return out
+
+
+def tie_rays(cone: Cone, monoms: Sequence[Tuple[int, ...]], *,
+             max_pairs: int = 400) -> List[Tuple[int, ...]]:
+    r"""「2 つの単項式が釣り合う壁」と錐の辺の交点を光線として集める。
+
+    `α, β` を `K` の単項式、`δ = α − β` とすると壁は `⟨w, δ⟩ = 0`。
+    錐の光線で `s_i = ⟨r_i, δ⟩` の符号が変わるとき、その壁は錐を切る。
+    辺 `[r_i, r_j]`(`s_i > 0 > s_j`)との交点は
+
+        w = (−s_j)·r_i + s_i·r_j      (係数はどちらも正なので錐の内部)
+
+    これが Newton 扇の壁そのもので、ここで星状細分すると**扇が進む**。
+    重心で細分すると `(1,1,2) → (1,2,3) → (1,3,4) → …` と漂流して
+    終わらない(実測で確認した)。
+    """
+    rays = cone.rays
+    n = len(rays)
+    out: List[Tuple[int, ...]] = []
+    seen = {tuple(r) for r in rays}
+    pairs = 0
+    for ai in range(len(monoms)):
+        for bi in range(ai + 1, len(monoms)):
+            pairs += 1
+            if pairs > max_pairs:
+                return out
+            delta = [monoms[ai][k] - monoms[bi][k]
+                     for k in range(len(monoms[ai]))]
+            if not any(delta):
+                continue
+            s = [sum(r[k] * delta[k] for k in range(len(delta)))
+                 for r in rays]
+            pos = [i for i in range(n) if s[i] > 0]
+            neg = [i for i in range(n) if s[i] < 0]
+            if not pos or not neg:
+                continue
+            for i in pos:
+                for j in neg:
+                    w = _primitive([(-s[j]) * rays[i][k] + s[i] * rays[j][k]
+                                    for k in range(len(delta))])
+                    if w in seen or not any(w):
+                        continue
+                    seen.add(w)
+                    out.append(w)
+    return out
+
+
+def cover_check(kids: List[Cone], parent: Cone, w) -> Tuple[bool, str]:
+    """星状細分の健全性の検査。
+
+    (1) 各子錐は親の光線のうち n−1 本 + w を持つ
+    (2) w は親の錐の**内部**にある(非負結合で表せ、係数が全て正)
+    どちらも破れたら覆いが保証されないので細分を使わない。
+    """
+    M = parent.matrix().T                     # 列が光線
+    try:
+        sol = M.solve(sp.Matrix(list(w)))
+    except Exception:                                          # noqa: BLE001
+        return False, "w を親の光線の結合で表せません"
+    if any(x < 0 for x in sol):
+        return False, f"w が親の錐の外 (係数 {list(sol)})"
+    pr = {tuple(r) for r in parent.rays}
+    for c in kids:
+        kr = {tuple(r) for r in c.rays}
+        if tuple(w) not in kr:
+            return False, "子錐に w が入っていません"
+        if len(kr & pr) != len(parent.rays) - 1:
+            return False, "子錐が親の光線を n−1 本持っていません"
+    return True, ""
+
+
+# ----------------------------------------------------------------------
+# 本体
+# ----------------------------------------------------------------------
+
+def subdivide_and_certify(gens, variables, *, max_depth: int = 4,
+                          max_cones: int = 64, max_terms: int = 200000,
+                          strict: bool = True, all_octants: bool = False,
+                          verbose: bool = False) -> FanResult:
+    r"""標準錐から始めて、解消できない錐を星状細分しながら λ を決める。
+
+    全チャートが解消できれば `λ = min_σ λ_σ` が**厳密**に出る。
+    """
+    variables = list(variables)
+    n = len(variables)
+    K = sp.expand(sum(sp.expand(g) ** 2 for g in gens))
+    out = FanResult()
+    if K == 0:
+        out.status, out.reason = "unknown", "K = 0"
+        return out
+    tau, w0, _d0 = tau_weights(gens, variables, verbose=False)
+    out.tau = tau
+    w_lp = _primitive([w0[v] for v in variables]) if tau is not sp.oo else None
+    # 壁を作るのに使う単項式。K の support を使う (生成元より細かい壁も拾う)
+    K_monoms = [tuple(int(e) for e in m)
+                for m in sp.Poly(K, *variables).monoms()]
+
+    root = Cone(rays=[tuple(1 if j == i else 0 for j in range(n))
+                      for i in range(n)], depth=0, note="標準錐")
+    stack: List[Cone] = [root]
+    charts: List[ChartCert] = []
+    n_done = 0
+    while stack:
+        if n_done >= max_cones:
+            out.notes.append(f"チャート数の上限 {max_cones} に達しました")
+            break
+        cone = stack.pop()
+        n_done += 1
+        cert = toric_chart(K, variables, cone, max_terms=max_terms,
+                           strict=strict)
+        if verbose:
+            print(f"  [深さ {cone.depth}] {cone.note}: "
+                  + (f"λ = {cert.lam}" if cert.resolved
+                     else f"未解消 ({cert.reason[:36]})"))
+        if cert.resolved:
+            charts.append(cert)
+            continue
+        if cone.depth >= max_depth or cert.det is None:
+            charts.append(cert)
+            continue
+        # 細分に入れる光線を選ぶ。**壁 (tie 超平面) が第一候補**で、
+        # 重心は最後の手段(重心だと扇が進まず漂流する)。
+        cands: List[Tuple[int, ...]] = []
+        cands.extend(tie_rays(cone, K_monoms))
+        if w_lp is not None:
+            M = cone.matrix().T
+            try:
+                sol = M.solve(sp.Matrix(list(w_lp)))
+                if all(x >= 0 for x in sol) and any(x > 0 for x in sol):
+                    cands.append(w_lp)
+            except Exception:                                  # noqa: BLE001
+                pass
+        cands.append(_primitive(cone.interior()))              # 重心 (最後)
+        chosen, kids = None, []
+        for w in cands:
+            k = star_subdivide(cone, w)
+            good, why = cover_check(k, cone, w)
+            if k and good:
+                chosen, kids = w, k
+                break
+        if chosen is None:
+            charts.append(cert)
+            out.notes.append(f"細分できませんでした ({cone.note})")
+            continue
+        for c in kids:
+            c.note = f"{cone.note} -> star@{chosen}"
+        stack.extend(kids)
+    out.charts = charts
+    ok = [c for c in charts if c.resolved]
+    bad = [c for c in charts if not c.resolved]
+    loose = [c for c in charts if c.resolved and not c.strict]
+    if ok:
+        out.upper = min(c.lam for c in ok)
+    if not ok:
+        out.status, out.reason = "unknown", "チャートが一つもありません"
+        return out
+    if bad:
+        out.status = "upper"
+        out.reason = (f"{len(bad)}/{len(charts)} 個のチャートが未解消。"
+                      " 下界は全チャートが揃って初めて出ます")
+        out.notes.append(f"解消できたチャートの最小 {out.upper} は"
+                         f"**上界**として健全(τ = {out.tau} と比較)")
+        return out
+    if loose:
+        out.status = "upper"
+        out.reason = (f"{len(loose)}/{len(charts)} 個のチャートで"
+                      " 例外因子の上の完備性が示せませんでした"
+                      " (原点以外の中心が残っている)")
+        out.notes.append("**上界としては健全**。下界にするには原点以外の"
+                         "中心での再帰 (recenter) が必要")
+        return out
+    if not all_octants:
+        out.status = "upper"
+        out.reason = ("正の象限しか覆っていません。実 RLCT には符号の"
+                      " 組み合わせが効くので下界は出ません")
+        out.notes.append("all_octants=True にすると 2^n 象限を回ります"
+                         " (n が小さいときだけ現実的)")
+        return out
+    out.lam = out.upper
+    out.exact, out.status = True, "exact"
+    return out
+
+
+# ----------------------------------------------------------------------
+
+def self_check(verbose: bool = True) -> int:
+    """真値既知の例。**厳密と言ってよい場合だけ厳密と言えるか**が本体。
+
+    `gens=[a+b]` は τ = 1 だが真値 λ = 1/2。`G(0) != 0` だけを見ていた
+    初版はここで 1 を「確定」と誤報した。この例が回帰検査の本体である。
+    """
+    a, b, c_ = sp.symbols("a b c", real=True)
+    cases = [
+        # (名前, gens, 変数, 真の λ, 厳密と言ってよいか)
+        ("<a, b>", [a, b], [a, b], sp.Integer(1), True),
+        ("<a²+b²>", [a**2 + b**2], [a, b], sp.Rational(1, 2), True),
+        ("<ab> (交差)", [a * b], [a, b], sp.Rational(1, 2), True),
+        ("<a², b⁴>", [a**2, b**4], [a, b], sp.Rational(3, 8), True),
+        ("<ab, c>", [a * b, c_], [a, b, c_], sp.Integer(1), True),
+        # 原点以外の中心が残る: 上界だけ出せばよい (厳密と言ってはいけない)
+        ("<a+b> (**反例**)", [a + b], [a, b], sp.Rational(1, 2), False),
+        ("<a²−b²>", [a**2 - b**2], [a, b], sp.Rational(1, 2), False),
+        ("<a²−b³> (cusp)", [a**2 - b**3], [a, b], sp.Rational(5, 12), False),
+        ("<a³−b⁴>", [a**3 - b**4], [a, b], sp.Rational(7, 24), False),
+        ("<a²+b²+c²>", [a**2 + b**2 + c_**2], [a, b, c_],
+         sp.Rational(3, 4), True),
+    ]
+    bad = 0
+    for name, gens, vs, truth, want_exact in cases:
+        r, _per = lambda_via_fan(gens, vs, max_depth=5, max_cones=64)
+        ok = True
+        # (1) 上界は健全でなければならない: upper >= truth
+        if r.upper is None or sp.Rational(r.upper) < truth:
+            ok = False
+        # (2) 厳密と言うなら真値と一致しなければならない
+        if r.status == "exact" and sp.Rational(r.lam) != truth:
+            ok = False
+        # (3) 厳密と言ってよい例では厳密と言えること
+        if want_exact and r.status != "exact":
+            ok = False
+        # (4) 厳密と言ってはいけない例で厳密と言わないこと
+        if (not want_exact) and r.status == "exact":
+            ok = False
+        if not ok:
+            bad += 1
+        mark = "o" if ok else "**NG**"
+        got = (f"λ = {r.lam} 確定" if r.status == "exact"
+               else f"上界 {r.upper} のみ")
+        print(f"  {name:22s} τ = {str(r.tau):>6s} 真値 {str(truth):>5s} "
+              f"{mark:6s} {got}")
+    print(f"\n自己検査: {len(cases)-bad}/{len(cases)} "
+          + ("通過" if bad == 0 else f"**{bad} 件 失敗**"))
+    return 1 if bad else 0
+
+
+
+
+# ----------------------------------------------------------------------
+# 符号の象限をまたぐ入口
+# ----------------------------------------------------------------------
+
+def lambda_via_fan(gens, variables, *, max_depth: int = 4,
+                   max_cones: int = 64, max_terms: int = 200000,
+                   max_sign_vars: int = 8, verbose: bool = False):
+    r"""2^n 個の符号象限すべてでトーリック細分を行い、λ を決める。
+
+    トーリック単項式写像は `y ≥ 0` なので**正の象限しか覆わない**。実 RLCT では
+    零点集合が座標超平面の外にありうるので、各象限 `ε ∈ {±1}^n` について
+    変数を `z_i → ε_i z_i`(λ 不変な線形変換)で振り、それぞれの正象限を見る。
+    体積は象限ごとの和なので
+
+        λ = min_ε λ(ε)
+
+    **上界だけなら象限を全部見る必要はない**(各チャートは実際の領域なので、
+    見た分だけで上界は健全)。**下界には全象限が必要。**
+
+    Returns (FanResult, 象限ごとの結果の辞書)
+    """
+    variables = list(variables)
+    n = len(variables)
+    if n > max_sign_vars:
+        r = subdivide_and_certify(gens, variables, max_depth=max_depth,
+                                  max_cones=max_cones, max_terms=max_terms,
+                                  all_octants=False, verbose=verbose)
+        r.notes.append(f"変数 {n} 本 > max_sign_vars={max_sign_vars} なので"
+                       f" 2^n 象限は回していません。**上界のみ**")
+        return r, {}
+    best: Optional[FanResult] = None
+    per: Dict[Tuple[int, ...], FanResult] = {}
+    all_exact = True
+    seen_K = set()
+    for bits in range(1 << n):
+        eps = tuple(1 if not (bits >> i) & 1 else -1 for i in range(n))
+        sub = {v: eps[i] * v for i, v in enumerate(variables)}
+        g2 = [sp.expand(sp.sympify(g).subs(sub, simultaneous=True))
+              for g in gens]
+        key = sp.srepr(sp.expand(sum(x ** 2 for x in g2)))
+        if key in seen_K:
+            continue                      # 同じ K になる象限は一度だけ
+        seen_K.add(key)
+        r = subdivide_and_certify(g2, variables, max_depth=max_depth,
+                                  max_cones=max_cones, max_terms=max_terms,
+                                  all_octants=True, verbose=verbose)
+        per[eps] = r
+        if r.status != "exact":
+            all_exact = False
+        if r.upper is not None and (best is None or best.upper is None
+                                    or r.upper < best.upper):
+            best = r
+    if best is None:
+        out = FanResult(status="unknown", reason="象限が一つも解けませんでした")
+        return out, per
+    out = FanResult(tau=best.tau, upper=min(r.upper for r in per.values()
+                                            if r.upper is not None),
+                    charts=best.charts)
+    out.notes.append(f"象限 {len(per)} 個(符号の重複を除いた数)を回りました")
+    if all_exact:
+        out.lam, out.exact, out.status = out.upper, True, "exact"
+    else:
+        out.status = "upper"
+        nb = [e for e, r in per.items() if r.status != "exact"]
+        out.reason = (f"{len(nb)}/{len(per)} 象限で厳密性が示せませんでした"
+                      f" -> **上界のみ**")
+        for e in nb[:4]:
+            out.notes.append(f"象限 {e}: {per[e].reason[:60]}")
+    return out, per
+
+
+if __name__ == "__main__":
+    raise SystemExit(self_check())

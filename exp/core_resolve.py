@@ -192,14 +192,37 @@ def main() -> int:
     print(f"  λ = λ_reg + λ_core = {lreg} + {lam_core} = {lreg + lam_core}"
           f"   参照 {lref}")
     print("\n=== 判定 ===")
-    if lam_core > krull:
-        print(f"  **λ_core = {lam_core} は Krull 上界 {krull} を超える "
-              f"-> 解消器の値が不健全**")
+    print("  ※ `λ_core <= g/2` (Krull) は **実 RLCT には成り立たない**ので")
+    print("     判定に使いません (12 変数 4 ブロックの平方和で λ = 3 > g/2 = 2)。")
+    print("     Krull は複素余次元の主張で、RLCT は実体積の指数です。")
+    bounds = [("Newton/τ", tau)]
+    try:
+        from exp.core_bound import tau_adapted
+        _t0, t_ad, dimL, _g2, _Y = tau_adapted(red, RV)
+        if t_ad is not None and dimL:
+            bounds.append((f"τ (2 次部分の共通核 dim L={dimL} に適合)", t_ad))
+    except Exception as e:                                     # noqa: BLE001
+        print(f"  (適合 τ を計算できませんでした: {type(e).__name__})")
+    best = None
+    for nm, b in bounds:
+        if b is None:
+            continue
+        print(f"  健全な上界 {nm}: λ_core <= {b}")
+        best = b if best is None else min(best, b)
+    if best is None:
+        print("  健全な上界が計算できませんでした。判定を保留します。")
+    elif lam_core > best:
+        print(f"  **λ_core = {lam_core} は健全な上界 {best} を超えるので"
+              f"、この値は誤りです。**")
+        print(f"     健全に言えるのは λ <= {lreg} + {best} = {lreg + best}"
+              f"   (参照 {lref})")
     elif lreg + lam_core == lref:
-        print("  **参照値と一致。単元因子の除去で過大評価が解消した。**")
+        print("  **参照値と一致しました。**")
     else:
-        print(f"  参照との差 {lreg + lam_core - lref}"
-              f" (健全な範囲: λ_core <= {min(krull, tau) if tau else krull})")
+        print(f"  λ_core = {lam_core} は上界 {best} の内側なので、"
+              "この上界では棄却できません。")
+        print(f"     λ = {lreg} + {lam_core} = {lreg + lam_core}"
+              f"   参照 {lref} との差 {lreg + lam_core - lref}")
     return 0
 
 

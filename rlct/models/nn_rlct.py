@@ -448,6 +448,98 @@ def _eliminate_regular(gens, variables, verbose=False):
 # ----------------------------------------------------------------------
 # 一般のモデル用のエントリポイント
 # ----------------------------------------------------------------------
+def _quadratic_initial_forms(gens, variables):
+    """各生成元の最低次斉次部分。全部 2 次のときだけ返す (それ以外は None)。"""
+    V = list(variables)
+    out = []
+    for g in gens:
+        e = sp.expand(g)
+        if e == 0:
+            continue
+        used = [v for v in V if v in e.free_symbols]
+        if not used:
+            return None
+        pp = sp.Poly(e, *used)
+        dmin = min(sum(m) for m in pp.monoms())
+        if dmin != 2:
+            return None
+        out.append(sp.expand(sum(
+            c * sp.prod([used[i] ** m[i] for i in range(len(used))])
+            for m, c in zip(pp.monoms(), pp.coeffs()) if sum(m) == 2)))
+    return out or None
+
+
+def _adapted_basis(gens, variables):
+    """2 次部分の共通核 L を最初の座標軸に乗せる正則行列を返す。
+
+    `L = ∩_j ker M_j` (M_j は 2 次部分の対称行列) の上では全ての 2 次部分が
+    恒等的に消えるので、`dim L > 0` は K の最低次斉次部分が退化している
+    ことの厳密な証明になる。`L` は座標に依らない内在的部分空間なので、
+    これは点ごとに well-defined な正規座標を与える。
+    """
+    V = list(variables)
+    inits = _quadratic_initial_forms(gens, V)
+    if not inits:
+        return None, 0
+    n = len(V)
+    Ms = [sp.Matrix(n, n, lambda i, j:
+                    sp.Rational(1, 2) * sp.diff(q, V[i], V[j])) for q in inits]
+    L = sp.Matrix.vstack(*Ms).nullspace()
+    if not L:
+        return None, 0
+    full = sp.Matrix.hstack(sp.Matrix.hstack(*L), sp.eye(n))
+    cur = sp.Matrix(n, 0, [])
+    for j in range(full.cols):
+        trial = sp.Matrix.hstack(cur, full.col(j))
+        if trial.rank() > cur.rank():
+            cur = trial
+        if cur.rank() == n:
+            break
+    return cur, len(L)
+
+
+def _resolve_in_adapted_coords(core_gens, core_vars, kwargs, *, notes=None):
+    """2 次部分の共通核に適合する座標で core を解き直す。
+
+    なぜ健全か (2026-12-08)
+    ----------------------
+    中心は `_min_center` が選ぶ**単項式の支持集合の最小被覆**で、これは
+    座標依存である。しかも代替中心への分岐が無いので、報告値は「その座標で
+    中心列が到達したチャートの値」であって解消全体にわたる最小ではない。
+    実測: H=(3,3,3) k=1 の core が元の座標で 3、2 次部分の共通核を座標軸に
+    乗せると 2 (健全な上界 tau も同様に 3 -> 2)。
+
+    lambda は線形座標変換で**不変**で、どの座標系の報告値も「見つけた
+    チャートの最小」= lambda の**上界**である。したがって複数の座標系の
+    最小を取るのは**無条件に健全**で、値は下がるだけである。
+
+    返り値 (lambda, m) か None。
+    """
+    try:
+        P, dimL = _adapted_basis(core_gens, core_vars)
+        if P is None or not dimL:
+            return None
+        n = len(core_vars)
+        Y = sp.symbols(f"_ac0:{n}", real=True)
+        sub = {core_vars[i]: sum(P[i, j] * Y[j] for j in range(n))
+               for i in range(n)}
+        g2 = [g for g in (sp.expand(g.subs(sub)) for g in core_gens) if g != 0]
+        if not g2:
+            return None
+        K2 = sp.expand(sum(g ** 2 for g in g2))
+        res2 = resolve_singularities(K2, list(Y), **dict(kwargs))
+        if res2.rlct is sp.oo:
+            return None
+        if notes is not None:
+            notes.append(f"座標探索: 2 次部分の共通核 dim L = {dimL} に適合する"
+                         f"座標で lambda_core = {res2.rlct} を得ました。")
+        return sp.Rational(res2.rlct), res2.multiplicity
+    except Exception as e:                                     # noqa: BLE001
+        if notes is not None:
+            notes.append(f"座標探索を諦めました ({type(e).__name__})。")
+        return None
+
+
 def _drop_unit_factors_ideal(gens, variables, *, notes=None, max_terms=4000):
     """各生成元から原点で消えない因子 (局所環の単元) を落とす。
 
@@ -620,7 +712,16 @@ def local_rlct_from_ideal(
         try:
             from rlct.core.newton import newton_multiplicity, rlct_via_newton
             with _timed("newton"):
-                lam_n, st_n = rlct_via_newton(K, core_vars, timeout_ms=8000)
+                # Newton の速い経路は上界を得るためのものなので、落ちても
+                # lambda の計算は続けられる。12 変数の core では凸包が
+                # 計算できずに例外になる (2026-12-08 に実機で QhullError)。
+                try:
+                    lam_n, st_n = rlct_via_newton(K, core_vars, timeout_ms=8000)
+                except Exception as _e:                        # noqa: BLE001
+                    notes.append(
+                        f"Newton の経路を諦めました ({type(_e).__name__})。"
+                        "上界が 1 つ減るだけで lambda の健全性は変わりません。")
+                    lam_n, st_n = None, None
             if st_n == "proved" and lam_n is not sp.oo:
                 m_n = newton_multiplicity(K, core_vars)
                 lam_core, m_core = lam_n, (int(m_n) if m_n else 1)
@@ -690,7 +791,19 @@ def local_rlct_from_ideal(
                         "** 引き戻しの恒等式 f(phi(y)) = y^k * unit * f_rest が"
                         f" 成立しない chart があります: {_unver[:3]}。"
                         " lambda_core は信用できません。 **")
-                lam_core, m_core = resolution.rlct, resolution.multiplicity
+                # --- 座標探索 (2026-12-08 に追加、健全) --------------
+                _alt = _resolve_in_adapted_coords(
+                    core_gens, core_vars, kwargs, notes=notes)
+                if (_alt is not None and resolution.rlct is not sp.oo
+                        and _alt[0] < sp.Rational(resolution.rlct)):
+                    notes.append(
+                        f"**座標探索で lambda_core が {resolution.rlct} -> "
+                        f"{_alt[0]} に下がりました** (lambda は線形座標変換で"
+                        "不変、どちらの値も上界なので最小を取るのは健全)。")
+                    lam_core, m_core = _alt[0], _alt[1]
+                else:
+                    lam_core, m_core = (resolution.rlct,
+                                        resolution.multiplicity)
                 core_route = "resolve"
             except ResolutionFailure:
                 # 解消が失敗したときだけ挟み込みに大きな予算を与える

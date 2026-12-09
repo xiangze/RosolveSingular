@@ -240,10 +240,35 @@ def find_offorigin_centers(chart, *, starts: int = 160, max_points: int = 4,
                 print(f"    [center] {chart.name}: {nz}")
             if len(out.points) >= max_points:
                 return out
-    if out.n_candidates == 0:
-        out.notes.append("数値探索で候補が一つも出ませんでした "
-                         "(有理点に限れば中心は無いと考えられます)")
+    # --- 完全性の判定 -------------------------------------------------
+    # 棄却理由には性質の違う二種類がある。
+    #   無害: phi(p) != 0 (原点に写らないので原点での局所 RLCT に無関係)、
+    #         原点そのもの、grad g (p) != 0 (非正規交差点でないので付け替え不要)
+    #   有害: g(p) != 0 (本物の零点だが有理数に丸めると外れる = 無理点の疑い)
+    # 無害な理由だけで落ちたなら「有理点に中心は無い」と言えるが、
+    # 有害な理由が一つでもあれば検証不能な候補が残っている。
+    HARMLESS = ("原点", "phi(p) != 0 (原点に写らない)", "grad g (p) != 0")
+    harmful = {k: v for k, v in out.rejected.items() if k not in HARMLESS}
+    if out.points:
+        out.verified_complete = False
+        out.notes.append("中心が見つかったので完全ではありません "
+                         "(付け替えて再帰すること)")
+    elif harmful:
+        out.verified_complete = False
+        out.notes.append(
+            "検証できなかった候補が残っています: "
+            + ", ".join(f"{k} x{v}" for k, v in harmful.items())
+            + "。**無理点の中心である可能性があり、有理数に丸める検証では"
+              "原理的に判定できません**")
+    else:
         out.verified_complete = True
+        if out.n_candidates == 0:
+            out.notes.append("数値探索で候補が一つも出ませんでした")
+        else:
+            out.notes.append(
+                f"候補 {out.n_candidates} 個はすべて無害な理由で落ちました "
+                "(原点に写らない / 非正規交差点でない) ので、"
+                "**有理点に中心は無い**と言えます")
     return out
 
 

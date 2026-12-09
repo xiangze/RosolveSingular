@@ -56,13 +56,16 @@ sols = sp.solve(eqs, others, dict=True)      # 11 変数の多項式連立の記
 """
 from __future__ import annotations
 
+import itertools
+
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import sympy as sp
 
-__all__ = ["CenterSearch", "find_offorigin_centers", "install",
+__all__ = ["CenterSearch", "lattice_zeros", "find_offorigin_centers",
+           "find_offorigin_centers_exact", "install",
            "exactness_report", "ExactnessReport", "self_check"]
 
 
@@ -105,6 +108,116 @@ def _snap(x: float, max_den: int, snap_tol: float) -> sp.Rational:
 
 
 # ----------------------------------------------------------------------
+
+def lattice_zeros(g: sp.Expr, others: Sequence[sp.Symbol], *,
+                  vals: Sequence[sp.Rational] = (sp.Integer(1), sp.Integer(-1),
+                                                 sp.Integer(2), sp.Integer(-2),
+                                                 sp.Rational(1, 2),
+                                                 sp.Rational(-1, 2)),
+                  max_support: int = 2, max_hits: int = 8,
+                  max_subs: int = 20000) -> List[Dict[sp.Symbol, sp.Rational]]:
+    r"""`g = 0` となる**単純な有理点**を厳密に列挙する(支持の小さい順)。
+
+    数値最小化よりこちらが本筋である。実測:
+
+    - 数値最小化は `|x| ~ 37`、次数 8 で破綻する。倍精度の誤差が `3.5e-4` に
+      なり、「最小値 `-8.6e-6`」は完全に誤差の中だった。緩い閾値
+      (`S < 1e-9` = `|g| < 3e-5`)が**偽の候補**を量産していた。
+    - 格子走査は**ミリ秒〜十数秒で厳密な零点**を出す。実コアで 46 個の
+      零点、うち 17 個が本物の中心だった。
+
+    構造化されたイデアル (ニューラルネットのファイバー) では中心が
+    `±1`, `±2`, `±1/2` のような単純な点に乗りやすい。これは偶然ではなく、
+    生成元が整数係数で、退化が「2 つの経路が打ち消す」形で起きるためである。
+
+    **網羅的ではない。** 支持が `max_support` 以下で値が `vals` の点しか見ない
+    ので、「見つからない」は「無い」の証明ではない。
+    """
+    out: List[Dict[sp.Symbol, sp.Rational]] = []
+    n = len(others)
+    subs_done = 0
+    for sup in range(1, max_support + 1):
+        for idx in itertools.combinations(range(n), sup):
+            for vv in itertools.product(vals, repeat=sup):
+                subs_done += 1
+                if subs_done > max_subs:
+                    return out
+                pt = {v: sp.Integer(0) for v in others}
+                for j, val in zip(idx, vv):
+                    pt[others[j]] = val
+                if sp.expand(g.subs(pt, simultaneous=True)) == 0:
+                    out.append(pt)
+                    if len(out) >= max_hits:
+                        return out
+    return out
+
+
+def find_offorigin_centers_exact(chart, *, max_support: int = 2,
+                                 max_points: int = 6, max_hits: int = 8,
+                                 max_terms: int = 60000,
+                                 verbose: bool = False) -> CenterSearch:
+    r"""厳密な格子走査で原点以外の中心を探す。**数値を一切使わない。**
+
+    中心の条件(`_offorigin_centers` と同じ):
+    `g = f_rest|_{e=0}` について `g = 0`、`∇g = 0`、`p ≠ 0`、`phi(p) = 0`。
+    """
+    out = CenterSearch()
+    gens = list(chart.gens)
+    f = chart.f_rest()
+    if f == 0 or not f.free_symbols:
+        out.notes.append("f_rest が定数なので中心はありません")
+        out.verified_complete = True
+        return out
+    if len(sp.Add.make_args(sp.expand(f))) > max_terms:
+        out.notes.append(f"f_rest が大きすぎるので省略 (上限 {max_terms} 項)")
+        return out
+    exc = [v for v, kv, hv in zip(gens, chart.k, chart.h) if kv > 0 or hv > 0]
+    if not exc:
+        out.notes.append("例外因子がありません")
+        out.verified_complete = True
+        return out
+    phi = dict(chart.phi)
+    for e in exc:
+        others = [v for v in gens if v != e]
+        if not others:
+            continue
+        g = sp.expand(f.subs({e: sp.Integer(0)}))
+        if g == 0 or not g.free_symbols:
+            continue
+        for pt in lattice_zeros(g, others, max_support=max_support,
+                               max_hits=max_hits):
+            out.n_candidates += 1
+            if all(pt[v] == 0 for v in others):
+                out.rejected["原点"] = out.rejected.get("原点", 0) + 1
+                continue
+            if any(sp.expand(sp.diff(g, v).subs(pt, simultaneous=True)) != 0
+                   for v in others):
+                out.rejected["grad g (p) != 0"] = \
+                    out.rejected.get("grad g (p) != 0", 0) + 1
+                continue
+            full = dict(pt)
+            full[e] = sp.Integer(0)
+            if any(sp.expand(sp.sympify(ex).subs(full, simultaneous=True)) != 0
+                   for ex in phi.values()):
+                out.rejected["phi(p) != 0 (原点に写らない)"] = \
+                    out.rejected.get("phi(p) != 0 (原点に写らない)", 0) + 1
+                continue
+            out.points.append(full)
+            out.n_verified += 1
+            if verbose:
+                nz = {str(k): str(v) for k, v in full.items() if v != 0}
+                print(f"    [center] {chart.name}: {nz}")
+            if len(out.points) >= max_points:
+                out.notes.append("中心が見つかりました (付け替えて再帰すること)")
+                return out
+    if out.points:
+        out.notes.append("中心が見つかりました (付け替えて再帰すること)")
+    else:
+        out.notes.append(
+            "格子 (支持 <= %d、値 ±1/±2/±1/2) に中心はありませんでした。"
+            "**網羅的ではないので「無い」の証明ではありません**" % max_support)
+    return out
+
 
 def find_offorigin_centers(chart, *, starts: int = 160, max_points: int = 4,
                            tol: float = 1e-9, snap_tol: float = 1e-6,
@@ -277,7 +390,8 @@ def find_offorigin_centers(chart, *, starts: int = 160, max_points: int = 4,
 # ----------------------------------------------------------------------
 
 def install(*, starts: int = 160, max_points: int = 4, seed: int = 0,
-            verbose: bool = False, keep_symbolic: bool = True):
+            verbose: bool = False, keep_symbolic: bool = True,
+            numeric_fallback: bool = False):
     r"""`resolve_singularity._offorigin_centers` を本モジュールで置き換える。
 
     `keep_symbolic=True` なら、まず元の `sp.solve` 版を**短い時間だけ**試し、
@@ -304,9 +418,16 @@ def install(*, starts: int = 160, max_points: int = 4, seed: int = 0,
                 stats["symbolic"] += 1
                 stats["found"] += len(pts)
                 return pts
-        res = find_offorigin_centers(chart, starts=starts,
-                                     max_points=max_solutions, seed=seed,
-                                     verbose=verbose)
+        # **厳密な格子走査を主経路にする。** 数値最小化は次数 8・|x| ~ 37 で
+        # 桁落ちして破綻し (倍精度の誤差 3.5e-4 に対し「最小値」-8.6e-6)、
+        # 緩い閾値が偽の候補を量産していた。格子走査は実コアで 46 個の厳密な
+        # 零点、うち 17 個の本物の中心を十数秒で出した。
+        res = find_offorigin_centers_exact(chart, max_points=max_solutions,
+                                           verbose=verbose)
+        if not res.points and numeric_fallback:
+            res = find_offorigin_centers(chart, starts=starts,
+                                         max_points=max_solutions, seed=seed,
+                                         verbose=verbose)
         stats["numeric"] += 1
         stats["found"] += len(res.points)
         if not res.verified_complete and not res.points:

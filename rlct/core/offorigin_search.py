@@ -389,9 +389,9 @@ def find_offorigin_centers(chart, *, starts: int = 160, max_points: int = 4,
 # 解消器への差し込み
 # ----------------------------------------------------------------------
 
-def install(*, starts: int = 160, max_points: int = 4, seed: int = 0,
+def install(*, starts: int = 160, max_points: int = 2, seed: int = 0,
             verbose: bool = False, keep_symbolic: bool = True,
-            numeric_fallback: bool = False):
+            numeric_fallback: bool = False, max_recenter_depth: int = 2):
     r"""`resolve_singularity._offorigin_centers` を本モジュールで置き換える。
 
     `keep_symbolic=True` なら、まず元の `sp.solve` 版を**短い時間だけ**試し、
@@ -405,10 +405,21 @@ def install(*, starts: int = 160, max_points: int = 4, seed: int = 0,
     # なるので、解消の**途中で**積算する。後から全節点を再検査するのは
     # 冗長で、しかも 101 節点 × starts=40 で予算を使い切った (実測)。
     stats = {"calls": 0, "symbolic": 0, "numeric": 0, "found": 0,
-             "all_complete": True, "incomplete_charts": []}
+             "all_complete": True, "incomplete_charts": [], "capped": 0}
 
     def hybrid(chart, max_solutions: int = 4):
         stats["calls"] += 1
+        # **素朴な付け替えは終わらない。** 平行移動だけでは不変量が減らず、
+        # 移動後に同じ退化が別の移動先に現れる。実測では
+        #   ...r3-u_1_weight_2_1r3-u_1_weight_2_1r3-...
+        # と同じ中心を付け替え続けて 1800 秒で打ち切りになった。
+        # resolve_singularity の `seen` は f_rest を見るが、平行移動で f_rest が
+        # 変わるので無限反復を検出できない。系列ごとに上限を置く。
+        nrec = sum(1 for st in getattr(chart, "steps", [])
+                   if getattr(st, "kind", "") == "recenter")
+        if nrec >= max_recenter_depth:
+            stats["capped"] = stats.get("capped", 0) + 1
+            return []
         if keep_symbolic and len(chart.gens) <= 5:
             try:
                 pts = orig(chart, max_solutions=max_solutions)
@@ -422,8 +433,8 @@ def install(*, starts: int = 160, max_points: int = 4, seed: int = 0,
         # 桁落ちして破綻し (倍精度の誤差 3.5e-4 に対し「最小値」-8.6e-6)、
         # 緩い閾値が偽の候補を量産していた。格子走査は実コアで 46 個の厳密な
         # 零点、うち 17 個の本物の中心を十数秒で出した。
-        res = find_offorigin_centers_exact(chart, max_points=max_solutions,
-                                           verbose=verbose)
+        res = find_offorigin_centers_exact(
+            chart, max_points=min(max_solutions, max_points), verbose=verbose)
         if not res.points and numeric_fallback:
             res = find_offorigin_centers(chart, starts=starts,
                                          max_points=max_solutions, seed=seed,

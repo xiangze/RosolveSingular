@@ -715,6 +715,16 @@ def self_check(verbose: bool = True) -> int:
         ("(ab)²", (a * b)**2, [a, b], sp.Rational(1, 2), False),
         ("(a²+b²)²", (a**2 + b**2)**2, [a, b], sp.Rational(1, 2), False),
         ("(ab−c²)²", (a * b - c**2)**2, [a, b, c], None, None),
+        # **陰性対照 — 例外因子上の双曲線は自動的に中心ではない。**
+        # λ = lct(ab+c²)/2 = min(1, 3/2)/2 = 1/2 (3 変数の非退化 2 次形式)。
+        # 解消木の C0-z-z は f_rest = (ab+1)² で、例外因子 c 上に双曲線
+        # ab = −1 を持つ。しかし phi = (a c², b, c) なので c = 0 では
+        # (0, b, 0) に写り、双曲線上では b != 0 ゆえ **phi(p) != 0**。
+        # もとの原点に写らないので局所 RLCT には無関係で、中心ではない。
+        # 実コアの双曲線 uv = −1 が本物の中心なのは phi(p) = 0 が成り立つから
+        # であり、「双曲線の形」ではなく phi が判定条件である。
+        ("(ab+c²)² 双曲線は非中心", (a * b + c**2)**2, [a, b, c],
+         sp.Rational(1, 2), None),
     ]
     bad = 0
     for name, f, vs, truth, want_center in cases:
@@ -815,6 +825,21 @@ def _invariant_self_check() -> Tuple[int, int]:
 
     # (6) 軌跡が空なら (0, 0, 0)。
     chk.append(("軌跡が空 -> (0,0,0)", chart_invariant(ch, []) == (0, 0, 0)))
+
+    # (7) **陰性対照 (チャート単位)** — 例外因子上の双曲線で phi(p) != 0 の場合。
+    #     (ab+c²)² の解消木の C0-z-z は f_rest = (ab+1)² で双曲線 ab = −1 を
+    #     持つが phi = (a c², b, c) なので原点に写らない。中心 0 個が正解。
+    from rlct.core.resolve_singularity import resolve_singularities as _rs
+    a, b, c = sp.symbols("a b c", real=True)
+    r = _rs((a * b + c**2)**2, [a, b, c], recenter=False)
+    hyp_charts = [nd for nd in r.nodes.values()
+                  if sp.factor(nd.f_rest()) == (a * b + 1)**2]
+    chk.append(("双曲線チャートが存在する", len(hyp_charts) == 1))
+    if hyp_charts:
+        s = find_offorigin_centers_exact(hyp_charts[0])
+        chk.append(("双曲線 & phi!=0 -> 中心 0 個", s.n_verified == 0))
+        chk.append(("落ちた理由は phi(p)!=0",
+                    any("phi(p) != 0" in k for k in s.rejected)))
 
     bad = 0
     for nm, ok in chk:

@@ -65,7 +65,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import sympy as sp
 
 __all__ = ["CenterSearch", "lattice_zeros", "find_offorigin_centers",
-           "multiplicity_at_origin", "chart_invariant", "last_step_kind",
+           "multiplicity_at_origin", "multiplicity_at_point", "center_locus",
+           "chart_invariant", "last_step_kind",
            "find_offorigin_centers_exact", "install",
            "exactness_report", "ExactnessReport", "self_check"]
 
@@ -404,28 +405,92 @@ def multiplicity_at_origin(chart) -> int:
     return min(sum(m) for m in ms) if ms else 0
 
 
-def chart_invariant(chart) -> Tuple[int, int, int]:
-    r"""ブローアップで**辞書式に減るべき**不変量。
+def multiplicity_at_point(chart, p: Dict[sp.Symbol, sp.Rational]) -> int:
+    r"""`f_rest` の点 `p` での消滅位数。
 
-    `(f_rest の重複度, 例外因子の数, 残っている変数の数)`。
-
-    **重要な発見**: 点の付け替えではこの不変量は減らない。むしろ**増える**。
-    解消済みチャートでは `f_rest(0) != 0` なので重複度は **0** だが、中心 `p` では
-    `f_rest` が消える(実コアでは**消滅位数がどれも 2**)。つまり付け替えは
-    重複度を `0 -> 2` に**上げる**。これが素朴な付け替えが終了しない本当の理由で、
-    実測では
-
-        ...r3-u_1_weight_2_1r3-u_1_weight_2_1r3-u_1_weight_2_1r3-...
-
-    と同じ中心を付け替え続けて 1800 秒で打ち切りになった。
-
-    Hironaka の算法では中心が**部分多様体**で、`max over 悪い点の重複度` が
-    減る。1 点ずつ付け替えても「悪い点」が 17 個あるのでこの最大値は減らない。
-    したがって**点の付け替えだけでは原理的に終わらない**。
+    `p` を原点に移す平行移動 `x -> p + x` を入れてから最低次数を測る。
     """
-    return (multiplicity_at_origin(chart),
-            sum(1 for kv, hv in zip(chart.k, chart.h) if kv > 0 or hv > 0),
-            len(chart.gens))
+    f = chart.f_rest()
+    if f == 0:
+        return 10 ** 9
+    sub = {v: v + p.get(v, 0) for v in chart.gens}
+    try:
+        P = sp.Poly(sp.expand(f.subs(sub, simultaneous=True)), *chart.gens)
+    except Exception:                                          # noqa: BLE001
+        return -1
+    ms = P.monoms()
+    return min(sum(m) for m in ms) if ms else 0
+
+
+def center_locus(chart, points: Optional[Sequence[Dict]] = None
+                 ) -> Tuple[int, List[Dict]]:
+    r"""このチャートの**中心軌跡**(= 重複度が最大の悪い点の集合)。
+
+    返り値は `(最大重複度, その重複度を達成する点のリスト)`。原点が特異なら
+    原点も候補に入れる(`f_rest(0) = 0` のとき)。`points` には格子走査で
+    見つかった原点以外の中心を渡す。
+
+    **ここが前版の誤りだった箇所**である。前版は重複度を**原点で**測っていた。
+    解消済みチャートでは `f_rest(0) != 0` なので原点での重複度は常に 0 で、
+    不変量は実質 `(0, 例外因子の数, 変数の数)` に退化していた。そして
+    `例外因子の数` はブローアップで**増えるのが正常**なので、
+
+        (0, 2, 12) -> (0, 3, 12)
+
+    が「不変量が増えた = 中心の取り方が誤り」と誤判定され、
+    「付け替え → 既存の座標変換 → 通常のブローアップ」の連鎖が
+    一歩目で止められていた(実測の `invariant_violations`)。
+
+    Hironaka の算法で減るのは**中心軌跡上で測った**量である。
+    """
+    cands: List[Dict] = []
+    f0 = chart.f_rest()
+    if f0 != 0 and sp.expand(f0).subs({v: 0 for v in chart.gens}) == 0:
+        cands.append({})
+    for p in (points or []):
+        cands.append(dict(p))
+    if not cands:
+        return 0, []
+    mults = [multiplicity_at_point(chart, p) for p in cands]
+    mmax = max(mults)
+    return mmax, [p for p, m in zip(cands, mults) if m == mmax]
+
+
+def _affine_hull_dim(chart, pts: Sequence[Dict]) -> int:
+    """点集合の**アフィン包の次元**。1 点以下なら 0。"""
+    if len(pts) <= 1:
+        return 0
+    gens = list(chart.gens)
+    rows = [[sp.Rational(p.get(v, 0)) for v in gens] for p in pts]
+    base = rows[0]
+    M = sp.Matrix([[a - b for a, b in zip(r, base)] for r in rows[1:]])
+    return int(M.rank())
+
+
+def chart_invariant(chart, points: Optional[Sequence[Dict]] = None
+                    ) -> Tuple[int, int, int]:
+    r"""ブローアップで**辞書式に減るべき**不変量 —— 中心軌跡上で測る。
+
+    `(中心軌跡上の最大重複度, 中心軌跡のアフィン包の次元, その重複度の点の数)`。
+
+    各項の根拠:
+
+    - **最大重複度**: 許容中心のブローアップで最大重複度は増えない
+      (標数 0 の標準事実)。真に減れば一歩前進。
+    - **アフィン包の次元**: 最大重複度が同じとき、中心軌跡が線形なら
+      `hull_center_indices` が軌跡**全体**を中心に取るので次元が落ちる。
+    - **点の数**: 孤立点の軌跡では 1 点ずつ付け替えても最大重複度は減らないが、
+      その重複度の点の数は少なくとも 1 つ減る。実コアで悪い点が 17 個あった
+      のに最大値が動かなかった現象がこの項に対応する。
+
+    `例外因子の数` と `変数の数` は**入れない**。例外因子の数はブローアップで
+    増えるのが正常で、減少すべき量に混ぜてはならない(前版の誤り)。
+
+    `points` を渡さないと軌跡は原点だけになり、解消済みチャートでは
+    `(0, 0, 0)` を返す。付け替えの判定に使うときは必ず格子走査の結果を渡す。
+    """
+    mmax, pts = center_locus(chart, points)
+    return (mmax, _affine_hull_dim(chart, pts), len(pts))
 
 
 def last_step_kind(chart) -> str:
@@ -474,19 +539,6 @@ def install(*, starts: int = 160, max_points: int = 2, seed: int = 0,
             return []
         nrec = sum(1 for st in getattr(chart, "steps", [])
                    if getattr(st, "kind", "") == "recenter")
-        # (2) **不変量の減少を検査する。** 前回の付け替え時点の不変量と比べ、
-        #     辞書式に減っていなければ中心の選び方が原理的に誤り
-        #     (= 点ではなく部分多様体を中心に取るべき) と報告する。
-        inv = chart_invariant(chart)
-        if check_invariant and nrec > 0:
-            key = chart.name.split("r")[0]
-            prev = inv_at_recenter.get(key)
-            if prev is not None and inv >= prev:
-                if len(stats["invariant_violations"]) < 8:
-                    stats["invariant_violations"].append(
-                        (chart.name[-44:], prev, inv))
-                stats["capped"] += 1
-                return []
         if nrec >= max_recenter_depth:
             stats["capped"] += 1
             return []
@@ -517,8 +569,22 @@ def install(*, starts: int = 160, max_points: int = 2, seed: int = 0,
             if len(stats["incomplete_charts"]) < 8:
                 stats["incomplete_charts"].append(
                     (chart.name, res.report().splitlines()[0]))
-        if res.points:
-            inv_at_recenter[chart.name.split("r")[0]] = inv
+        # (2) **不変量の減少を検査する。** 中心軌跡が手に入ってから測る
+        #     (前版は探索の**前**に原点で測っていたので、軌跡を見ていなかった)。
+        #     前回の付け替え時点の不変量と比べ辞書式に減っていなければ、
+        #     中心の選び方が原理的に誤り (= 点ではなく部分多様体を中心に
+        #     取るべき) と報告して打ち切る。
+        if res.points and check_invariant:
+            inv = chart_invariant(chart, res.points)
+            key = chart.name.split("r")[0]
+            prev = inv_at_recenter.get(key)
+            if prev is not None and inv >= prev:
+                if len(stats["invariant_violations"]) < 8:
+                    stats["invariant_violations"].append(
+                        (chart.name[-44:], prev, inv))
+                stats["capped"] += 1
+                return []
+            inv_at_recenter[key] = inv
         hybrid.last = res                                      # type: ignore
         return res.points
 
@@ -687,10 +753,75 @@ def self_check(verbose: bool = True) -> int:
         if not ok:
             bad += 1
         print(f"  厳密性の判定: {nm:28s} {'o' if ok else '**NG**'}")
-    n = len(cases) + 2
+    nb, bad2 = _invariant_self_check()
+    bad += bad2
+    n = len(cases) + 2 + nb
     print(f"\n自己検査: {n-bad}/{n} " + ("通過" if bad == 0 else
                                         f"**{bad} 件 失敗**"))
     return 1 if bad else 0
+
+
+class _FakeChart:
+    """不変量の算術だけを検査するための最小のチャート。"""
+
+    def __init__(self, f, gens, k=None, h=None, name="c0"):
+        self._f, self.gens, self.name = f, list(gens), name
+        self.k = list(k) if k is not None else [0] * len(self.gens)
+        self.h = list(h) if h is not None else [0] * len(self.gens)
+        self.steps = []
+
+    def f_rest(self):
+        return self._f
+
+
+def _invariant_self_check() -> Tuple[int, int]:
+    r"""中心軌跡上の不変量の算術を検査する。
+
+    **陰性対照を必ず入れる**: `例外因子の数` を変えても不変量が動かないこと。
+    前版の誤りはまさにここで、`n_exc` が増えただけで違反と判定されていた。
+    """
+    u, v = sp.symbols("u v", real=True)
+    ch = _FakeChart((u * v + 1)**2, [u, v])
+    hyp = [{u: sp.Rational(a), v: -1 / sp.Rational(a)}
+           for a in (1, -1, 2, -2, sp.Rational(1, 2))]
+    line = [{u: sp.Integer(0), v: sp.Integer(t)} for t in (1, 2, 3)]
+    chk = []
+
+    # (1) 点での重複度: 原点では f_rest(0) = 1 != 0 なので 0、
+    #     双曲線上の点では (uv+1) が消えて位数 2。
+    chk.append(("原点での重複度 = 0", multiplicity_at_origin(ch) == 0))
+    chk.append(("双曲線上の重複度 = 2",
+                multiplicity_at_point(ch, hyp[0]) == 2))
+
+    # (2) 中心軌跡: 原点は特異でないので入らない。双曲線上の 5 点が軌跡。
+    mmax, pts = center_locus(ch, hyp)
+    chk.append(("軌跡の最大重複度 = 2", mmax == 2))
+    chk.append(("軌跡の点の数 = 5", len(pts) == 5))
+
+    # (3) アフィン包の次元: 双曲線上の点は 2 次元に張る。直線上の点は 1 次元。
+    chk.append(("双曲線のアフィン包 = 2", _affine_hull_dim(ch, hyp) == 2))
+    chk.append(("直線のアフィン包 = 1", _affine_hull_dim(ch, line) == 1))
+    chk.append(("1 点のアフィン包 = 0", _affine_hull_dim(ch, hyp[:1]) == 0))
+
+    # (4) **陰性対照**: 例外因子の数 (k, h) を変えても不変量は動かない。
+    ch2 = _FakeChart((u * v + 1)**2, [u, v], k=[3, 1], h=[2, 0])
+    chk.append(("n_exc に依存しない",
+                chart_invariant(ch, hyp) == chart_invariant(ch2, hyp)))
+
+    # (5) 1 点ずつ付け替えると「その重複度の点の数」が減る = 辞書式に減少。
+    i5 = chart_invariant(ch, hyp)
+    i4 = chart_invariant(ch, hyp[:4])
+    chk.append(("点が減れば不変量も減る", i4 < i5))
+
+    # (6) 軌跡が空なら (0, 0, 0)。
+    chk.append(("軌跡が空 -> (0,0,0)", chart_invariant(ch, []) == (0, 0, 0)))
+
+    bad = 0
+    for nm, ok in chk:
+        if not ok:
+            bad += 1
+        print(f"  中心軌跡の不変量: {nm:28s} {'o' if ok else '**NG**'}")
+    return len(chk), bad
 
 
 if __name__ == "__main__":

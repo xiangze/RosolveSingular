@@ -42,12 +42,12 @@ L = NN.local_rlct_from_ideal(out["generators"], out["variables"],
 G, V = list(L.core_gens), list(L.core_vars)
 K = sp.expand(sum(sp.expand(g) ** 2 for g in G))
 P(f"core: {len(G)} 生成元、{len(V)} 変数、K は {len(sp.Add.make_args(K))} 項")
-P(f"真値 (三経路一致): lambda_core = {L.lam_core}\n")
+P(f"三経路の上界が一致する値 (真値とは限らない): lambda_core = {L.lam_core}\n")
 
 for tag, rc, rmv in (("recenter 無し (基準)", False, 4),
                      ("recenter 有り + 数値探索", True, 16)):
     if rc:
-        orig = install(starts=STARTS, seed=0, verbose=True)
+        orig = install(starts=STARTS, seed=0, verbose=False, max_points=2, max_recenter_depth=2)
     t0 = time.time()
     signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(_TO()))
     signal.alarm(TO)

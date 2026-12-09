@@ -65,6 +65,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import sympy as sp
 
 __all__ = ["CenterSearch", "lattice_zeros", "find_offorigin_centers",
+           "multiplicity_at_origin", "chart_invariant", "last_step_kind",
            "find_offorigin_centers_exact", "install",
            "exactness_report", "ExactnessReport", "self_check"]
 
@@ -385,13 +386,62 @@ def find_offorigin_centers(chart, *, starts: int = 160, max_points: int = 4,
     return out
 
 
+
+# ----------------------------------------------------------------------
+# 付け替えの規則 — 不変量と「付け替え単独の禁止」
+# ----------------------------------------------------------------------
+
+def multiplicity_at_origin(chart) -> int:
+    """`f_rest` の原点での消滅位数。単元なら 0。"""
+    f = chart.f_rest()
+    if f == 0:
+        return 10 ** 9
+    try:
+        P = sp.Poly(sp.expand(f), *chart.gens)
+    except Exception:                                          # noqa: BLE001
+        return -1
+    ms = P.monoms()
+    return min(sum(m) for m in ms) if ms else 0
+
+
+def chart_invariant(chart) -> Tuple[int, int, int]:
+    r"""ブローアップで**辞書式に減るべき**不変量。
+
+    `(f_rest の重複度, 例外因子の数, 残っている変数の数)`。
+
+    **重要な発見**: 点の付け替えではこの不変量は減らない。むしろ**増える**。
+    解消済みチャートでは `f_rest(0) != 0` なので重複度は **0** だが、中心 `p` では
+    `f_rest` が消える(実コアでは**消滅位数がどれも 2**)。つまり付け替えは
+    重複度を `0 -> 2` に**上げる**。これが素朴な付け替えが終了しない本当の理由で、
+    実測では
+
+        ...r3-u_1_weight_2_1r3-u_1_weight_2_1r3-u_1_weight_2_1r3-...
+
+    と同じ中心を付け替え続けて 1800 秒で打ち切りになった。
+
+    Hironaka の算法では中心が**部分多様体**で、`max over 悪い点の重複度` が
+    減る。1 点ずつ付け替えても「悪い点」が 17 個あるのでこの最大値は減らない。
+    したがって**点の付け替えだけでは原理的に終わらない**。
+    """
+    return (multiplicity_at_origin(chart),
+            sum(1 for kv, hv in zip(chart.k, chart.h) if kv > 0 or hv > 0),
+            len(chart.gens))
+
+
+def last_step_kind(chart) -> str:
+    st = getattr(chart, "steps", None)
+    return getattr(st[-1], "kind", "") if st else ""
+
+
 # ----------------------------------------------------------------------
 # 解消器への差し込み
 # ----------------------------------------------------------------------
 
 def install(*, starts: int = 160, max_points: int = 2, seed: int = 0,
             verbose: bool = False, keep_symbolic: bool = True,
-            numeric_fallback: bool = False, max_recenter_depth: int = 2):
+            numeric_fallback: bool = False, max_recenter_depth: int = 2,
+            require_blowup_after_recenter: bool = True,
+            check_invariant: bool = True):
     r"""`resolve_singularity._offorigin_centers` を本モジュールで置き換える。
 
     `keep_symbolic=True` なら、まず元の `sp.solve` 版を**短い時間だけ**試し、
@@ -405,7 +455,9 @@ def install(*, starts: int = 160, max_points: int = 2, seed: int = 0,
     # なるので、解消の**途中で**積算する。後から全節点を再検査するのは
     # 冗長で、しかも 101 節点 × starts=40 で予算を使い切った (実測)。
     stats = {"calls": 0, "symbolic": 0, "numeric": 0, "found": 0,
-             "all_complete": True, "incomplete_charts": [], "capped": 0}
+             "all_complete": True, "incomplete_charts": [], "capped": 0,
+             "blocked_bare_recenter": 0, "invariant_violations": []}
+    inv_at_recenter: Dict[str, Tuple[int, int, int]] = {}
 
     def hybrid(chart, max_solutions: int = 4):
         stats["calls"] += 1
@@ -415,10 +467,28 @@ def install(*, starts: int = 160, max_points: int = 2, seed: int = 0,
         # と同じ中心を付け替え続けて 1800 秒で打ち切りになった。
         # resolve_singularity の `seen` は f_rest を見るが、平行移動で f_rest が
         # 変わるので無限反復を検出できない。系列ごとに上限を置く。
+        # (1) **付け替え単独を禁止する。** 直前の手が付け替えなら、まず
+        #     ブローアップを通す。付け替えを連続させるのが無限ループの形。
+        if require_blowup_after_recenter and last_step_kind(chart) == "recenter":
+            stats["blocked_bare_recenter"] += 1
+            return []
         nrec = sum(1 for st in getattr(chart, "steps", [])
                    if getattr(st, "kind", "") == "recenter")
+        # (2) **不変量の減少を検査する。** 前回の付け替え時点の不変量と比べ、
+        #     辞書式に減っていなければ中心の選び方が原理的に誤り
+        #     (= 点ではなく部分多様体を中心に取るべき) と報告する。
+        inv = chart_invariant(chart)
+        if check_invariant and nrec > 0:
+            key = chart.name.split("r")[0]
+            prev = inv_at_recenter.get(key)
+            if prev is not None and inv >= prev:
+                if len(stats["invariant_violations"]) < 8:
+                    stats["invariant_violations"].append(
+                        (chart.name[-44:], prev, inv))
+                stats["capped"] += 1
+                return []
         if nrec >= max_recenter_depth:
-            stats["capped"] = stats.get("capped", 0) + 1
+            stats["capped"] += 1
             return []
         if keep_symbolic and len(chart.gens) <= 5:
             try:
@@ -447,6 +517,8 @@ def install(*, starts: int = 160, max_points: int = 2, seed: int = 0,
             if len(stats["incomplete_charts"]) < 8:
                 stats["incomplete_charts"].append(
                     (chart.name, res.report().splitlines()[0]))
+        if res.points:
+            inv_at_recenter[chart.name.split("r")[0]] = inv
         hybrid.last = res                                      # type: ignore
         return res.points
 

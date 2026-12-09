@@ -48,7 +48,10 @@ P(f"三経路の上界が一致する値 (真値とは限らない): lambda_core
 for tag, rc, rmv in (("recenter 無し (基準)", False, 4),
                      ("recenter 有り + 数値探索", True, 16)):
     if rc:
-        orig = install(starts=STARTS, seed=0, verbose=False, max_points=2, max_recenter_depth=2)
+        orig = install(starts=STARTS, seed=0, verbose=False, max_points=2,
+                       max_recenter_depth=3,
+                       require_blowup_after_recenter=True,
+                       check_invariant=True)
     t0 = time.time()
     signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(_TO()))
     signal.alarm(TO)
@@ -77,8 +80,12 @@ for tag, rc, rmv in (("recenter 無し (基準)", False, 4),
         P(f"  節点 {len(e.nodes or {})}、recenter 手数 {nrec}")
         if rc:
             st = RS._offorigin_centers.stats
-            P(f"  探索: 呼び出し {st['calls']} 回、見つかった点 {st['found']} 個、"
-              f"深さ上限で打ち切り {st.get('capped', 0)} 回")
+            P(f"  探索: 呼び出し {st['calls']} 回、見つかった点 {st['found']} 個")
+            P(f"  付け替え単独を禁止して弾いた: "
+              f"{st['blocked_bare_recenter']} 回、"
+              f"不変量が減らず打ち切り: {st['capped']} 回")
+            for _nm, _pv, _nw in st["invariant_violations"][:4]:
+                P(f"    不変量が減らない: {_nm}  {_pv} -> {_nw}")
             restore(orig)
         P("")
         continue

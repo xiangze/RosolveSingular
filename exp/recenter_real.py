@@ -81,19 +81,18 @@ for tag, rc, rmv in (("recenter 無し (基準)", False, 4),
           f"数値 {st['numeric']})、見つかった点 {st['found']} 個")
     for w in (r.warnings or [])[:4]:
         P(f"  警告: {w[:110]}")
-    # 残っている中心が本当に無いかを全節点で確認する
-    complete, tot_cand, tot_ver = True, 0, 0
-    for nd in r.nodes.values():
-        if not getattr(nd, "resolved", False):
-            continue
-        s = find_offorigin_centers(nd, starts=40, seed=1)
-        tot_cand += s.n_candidates
-        tot_ver += s.n_verified
-        if not s.verified_complete:
-            complete = False
-    P(f"  解消済み節点の再検査: 候補 {tot_cand}、検証済み {tot_ver}、"
-      f"「無い」と言える: {complete}")
-    rep = exactness_report(r, center_search_complete=(complete and tot_ver == 0))
+    # 中心探索の完全性は解消の**途中で**積算してある (追加費用ゼロ)。
+    # 後から全節点を再検査すると 101 節点 x starts=40 で予算を使い切る (実測)。
+    if rc:
+        st = RS._offorigin_centers.stats
+        complete = bool(st["all_complete"]) and st["found"] == 0
+        P(f"  中心探索の完全性: all_complete={st['all_complete']}、"
+          f"見つかった点 {st['found']} 個 -> 「中心は無い」と言える: {complete}")
+        for nm, why in st["incomplete_charts"]:
+            P(f"    未完了: {nm}: {why}")
+    else:
+        complete = None
+    rep = exactness_report(r, center_search_complete=complete)
     P(rep.report())
     P("")
     if rc:

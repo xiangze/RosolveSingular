@@ -251,7 +251,11 @@ def install(*, starts: int = 160, max_points: int = 4, seed: int = 0,
     """
     import rlct.core.resolve_singularity as RS
     orig = RS._offorigin_centers
-    stats = {"calls": 0, "symbolic": 0, "numeric": 0, "found": 0}
+    # all_complete: 全ての呼び出しで「中心は無い」と言えたか。これが証明書に
+    # なるので、解消の**途中で**積算する。後から全節点を再検査するのは
+    # 冗長で、しかも 101 節点 × starts=40 で予算を使い切った (実測)。
+    stats = {"calls": 0, "symbolic": 0, "numeric": 0, "found": 0,
+             "all_complete": True, "incomplete_charts": []}
 
     def hybrid(chart, max_solutions: int = 4):
         stats["calls"] += 1
@@ -269,6 +273,12 @@ def install(*, starts: int = 160, max_points: int = 4, seed: int = 0,
                                      verbose=verbose)
         stats["numeric"] += 1
         stats["found"] += len(res.points)
+        if not res.verified_complete and not res.points:
+            # 候補は出たが厳密に検証できなかった / 探索を省略した
+            stats["all_complete"] = False
+            if len(stats["incomplete_charts"]) < 8:
+                stats["incomplete_charts"].append(
+                    (chart.name, res.report().splitlines()[0]))
         hybrid.last = res                                      # type: ignore
         return res.points
 

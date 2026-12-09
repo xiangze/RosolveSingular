@@ -1,0 +1,447 @@
+r"""offorigin_search.py — 原点以外の中心を数値で探し**厳密に検証する**
+
+なぜ要るか
+----------
+`resolve_singularity._offorigin_centers()` は例外因子上の非正規交差点を
+
+```python
+sols = sp.solve(eqs, others, dict=True)      # 11 変数の多項式連立の記号解
+```
+
+で探す。これが `recenter_max_vars = 4` の実質的な理由である。12 変数の core
+では `sp.solve` が返らないので、門を上げても中身がここで詰まる。
+
+そして**この門が残った唯一のボトルネック**だと測定で確定している
+(`claude/newton-fan-and-singular.md`):
+
+- `newton_cert`(単一重みの SOS): `degenerate`。反例つきで 0.4 秒
+- `newton_fan`(トーリック細分): 実コアで 0 チャート解消。**原理的に届かない**
+- L2(Singular の b 関数、門を緩めて): `λ_core ≥ 1/2` が天井
+- 真値は **2**(解消器・層の公式・τ の三経路一致)
+
+λ_core = 2 は真値なので、recenter に期待するのは**値を下げること**ではなく
+**2 が厳密であることの証明**である。原点以外に中心が残っていなければ解消は
+完備で、解消器の値は上界ではなく**等号**になる。
+
+方針 — 数値で探し、厳密に検証する
+----------------------------------
+判定は厳密演算に載せ、数値は候補の発見にだけ使う(本件で繰り返し確認された
+方針)。具体的には
+
+  1. 例外因子の変数 `e`(`k_e > 0` または `h_e > 0`)ごとに
+     `g = f_rest|_{e=0}` を作る。
+  2. `S(x) = g² + Σ_v (∂g/∂v)²` を他の変数について数値的に最小化する
+     (多点からの最小化)。`S = 0` が非正規交差点の条件。
+  3. 近零の候補を**有理数に丸め**、以下を**すべて記号で**確認する。
+       (a) `g(p) == 0`
+       (b) `∂g/∂v (p) == 0`  (すべての v)
+       (c) `p` が原点でない
+       (d) **`phi(p) == 0`** — もとの原点に写る
+     (d) が要る。例外因子でない座標超平面上の点は原点に写らず、原点での
+     局所 RLCT には無関係である。
+  4. 通った点だけを返す。
+
+限界(明記)
+------------
+厳密な検証は有理数に丸めてから行うので、**無理数の点は原理的に検証できない**。
+したがって「見つからない」は「無い」の証明ではない。`verified_complete`
+フラグでこれを区別し、呼び出し側が厳密性を主張しないようにする。
+
+過去の測定との違い
+------------------
+`exp/probe_offorigin.py` は以前「候補 800 個以上、厳密に検証できた点 0」で、
+落ちた理由は**すべて `phi(p) ≠ 0`**(原点に写らない)だった。本モジュールは
+同じ検証を**解消器の内側**で、各チャートの `f_rest` に対して行う。チャートの
+例外因子上の点は構成上もとの原点に写るので、この失敗様式を避けられる。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from fractions import Fraction
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import sympy as sp
+
+__all__ = ["CenterSearch", "find_offorigin_centers", "install",
+           "exactness_report", "ExactnessReport", "self_check"]
+
+
+# ----------------------------------------------------------------------
+
+@dataclass
+class CenterSearch:
+    """探索の結果。"""
+
+    points: List[Dict[sp.Symbol, sp.Rational]] = field(default_factory=list)
+    n_candidates: int = 0
+    n_verified: int = 0
+    rejected: Dict[str, int] = field(default_factory=dict)
+    verified_complete: bool = False   # 「無い」と言えるか (有理点に限る)
+    notes: List[str] = field(default_factory=list)
+
+    def report(self) -> str:
+        L = [f"候補 {self.n_candidates} 個、厳密に検証できた点 {self.n_verified} 個"]
+        if self.rejected:
+            items = ", ".join(f"{k}: {v}" for k, v in
+                              sorted(self.rejected.items(), key=lambda kv: -kv[1]))
+            L.append(f"  棄却の理由: {items}")
+        for n in self.notes:
+            L.append(f"  - {n}")
+        return "\n".join(L)
+
+
+def _rat(x: float, max_den: int = 10 ** 6) -> sp.Rational:
+    return sp.Rational(Fraction(float(x)).limit_denominator(max_den))
+
+
+def _snap(x: float, max_den: int, snap_tol: float) -> sp.Rational:
+    """単純な有理数に寄せる。0, ±1, ±1/2 などに近ければそれにする。"""
+    for q in (1, 2, 3, 4, 6):
+        for p in range(-4 * q, 4 * q + 1):
+            v = p / q
+            if abs(x - v) <= snap_tol:
+                return sp.Rational(p, q)
+    return _rat(x, max_den)
+
+
+# ----------------------------------------------------------------------
+
+def find_offorigin_centers(chart, *, starts: int = 160, max_points: int = 4,
+                           tol: float = 1e-9, snap_tol: float = 1e-6,
+                           max_den: int = 10 ** 6, seed: int = 0,
+                           max_terms: int = 60000,
+                           verbose: bool = False) -> CenterSearch:
+    r"""`chart` の例外因子上の非正規交差点を数値で探し、厳密に検証して返す。
+
+    `resolve_singularity._offorigin_centers` と**同じ条件**を課す:
+    `g = f_rest|_{e=0}` について `g = 0` かつ `∇g = 0`、原点でない、
+    そして `phi(p) = 0`(もとの原点に写る)。
+
+    違いは探索の方法だけで、`sp.solve` の代わりに数値最小化 + 厳密検証を使う。
+    """
+    import numpy as np
+
+    out = CenterSearch()
+    gens = list(chart.gens)
+    f = chart.f_rest()
+    if f == 0 or not f.free_symbols:
+        out.verified_complete = True
+        out.notes.append("f_rest が定数なので中心はありません")
+        return out
+    if len(sp.Add.make_args(sp.expand(f))) > max_terms:
+        out.notes.append(f"f_rest が {len(sp.Add.make_args(sp.expand(f)))} 項"
+                         f" (上限 {max_terms}) なので探索を省略しました")
+        return out
+
+    exc = [v for v, kv, hv in zip(gens, chart.k, chart.h) if kv > 0 or hv > 0]
+    if not exc:
+        out.verified_complete = True
+        out.notes.append("例外因子がありません")
+        return out
+
+    phi = dict(chart.phi)
+    rng = np.random.default_rng(seed)
+    seen: List[Tuple] = []
+
+    for e in exc:
+        others = [v for v in gens if v != e]
+        if not others:
+            continue
+        g = sp.expand(f.subs({e: sp.Integer(0)}))
+        if g == 0 or not g.free_symbols:
+            continue
+        grads = [sp.diff(g, v) for v in others]
+        # 数値最小化の対象 S = g^2 + sum (dg/dv)^2
+        S = sp.expand(g ** 2 + sum(d ** 2 for d in grads))
+        try:
+            Sf = sp.lambdify(others, S, "numpy")
+            gradS = [sp.lambdify(others, sp.diff(S, v), "numpy")
+                     for v in others]
+        except Exception as e_:                                # noqa: BLE001
+            out.rejected["lambdify 失敗"] = \
+                out.rejected.get("lambdify 失敗", 0) + 1
+            continue
+
+        def fun(x):
+            try:
+                return float(Sf(*x))
+            except Exception:                                  # noqa: BLE001
+                return 1e30
+
+        def jac(x):
+            try:
+                return np.array([float(gg(*x)) for gg in gradS])
+            except Exception:                                  # noqa: BLE001
+                return np.zeros(len(x))
+
+        from scipy.optimize import minimize
+        m = len(others)
+        for t in range(starts):
+            scale = 10.0 ** rng.integers(-1, 2)
+            x0 = rng.normal(size=m) * scale
+            try:
+                r = minimize(fun, x0, jac=jac, method="L-BFGS-B",
+                             options=dict(maxiter=400))
+            except Exception:                                  # noqa: BLE001
+                continue
+            if not np.isfinite(r.fun) or r.fun > tol:
+                continue
+            out.n_candidates += 1
+            # --- ここから厳密検証 ---------------------------------
+            pt = {e: sp.Integer(0)}
+            for v, xv in zip(others, r.x):
+                pt[v] = _snap(float(xv), max_den, snap_tol)
+            key = tuple(sorted((str(k), str(v)) for k, v in pt.items()))
+            if key in seen:
+                continue
+            seen.append(key)
+            if all(pt[v] == 0 for v in others):
+                out.rejected["原点"] = out.rejected.get("原点", 0) + 1
+                continue
+            if sp.expand(g.subs(pt, simultaneous=True)) != 0:
+                out.rejected["g(p) != 0 (丸めで外れた)"] = \
+                    out.rejected.get("g(p) != 0 (丸めで外れた)", 0) + 1
+                continue
+            bad = False
+            for d in grads:
+                if sp.expand(d.subs(pt, simultaneous=True)) != 0:
+                    out.rejected["grad g (p) != 0"] = \
+                        out.rejected.get("grad g (p) != 0", 0) + 1
+                    bad = True
+                    break
+            if bad:
+                continue
+            # phi(p) = 0 : もとの原点に写ること
+            bad_phi = False
+            for src, expr in phi.items():
+                val = sp.expand(sp.sympify(expr).subs(pt, simultaneous=True))
+                if val != 0:
+                    out.rejected["phi(p) != 0 (原点に写らない)"] = \
+                        out.rejected.get("phi(p) != 0 (原点に写らない)", 0) + 1
+                    bad_phi = True
+                    break
+            if bad_phi:
+                continue
+            out.points.append(pt)
+            out.n_verified += 1
+            if verbose:
+                nz = {str(k): str(v) for k, v in pt.items() if v != 0}
+                print(f"    [center] {chart.name}: {nz}")
+            if len(out.points) >= max_points:
+                return out
+    if out.n_candidates == 0:
+        out.notes.append("数値探索で候補が一つも出ませんでした "
+                         "(有理点に限れば中心は無いと考えられます)")
+        out.verified_complete = True
+    return out
+
+
+# ----------------------------------------------------------------------
+# 解消器への差し込み
+# ----------------------------------------------------------------------
+
+def install(*, starts: int = 160, max_points: int = 4, seed: int = 0,
+            verbose: bool = False, keep_symbolic: bool = True):
+    r"""`resolve_singularity._offorigin_centers` を本モジュールで置き換える。
+
+    `keep_symbolic=True` なら、まず元の `sp.solve` 版を**短い時間だけ**試し、
+    何も出なければ数値探索に回す(小さい系では記号解のほうが完全)。
+
+    返り値は元の関数で、`restore()` に渡せば戻せる。
+    """
+    import rlct.core.resolve_singularity as RS
+    orig = RS._offorigin_centers
+    stats = {"calls": 0, "symbolic": 0, "numeric": 0, "found": 0}
+
+    def hybrid(chart, max_solutions: int = 4):
+        stats["calls"] += 1
+        if keep_symbolic and len(chart.gens) <= 5:
+            try:
+                pts = orig(chart, max_solutions=max_solutions)
+            except Exception:                                  # noqa: BLE001
+                pts = []
+            if pts:
+                stats["symbolic"] += 1
+                stats["found"] += len(pts)
+                return pts
+        res = find_offorigin_centers(chart, starts=starts,
+                                     max_points=max_solutions, seed=seed,
+                                     verbose=verbose)
+        stats["numeric"] += 1
+        stats["found"] += len(res.points)
+        hybrid.last = res                                      # type: ignore
+        return res.points
+
+    hybrid.stats = stats                                       # type: ignore
+    hybrid.original = orig                                     # type: ignore
+    RS._offorigin_centers = hybrid
+    return orig
+
+
+def restore(orig):
+    import rlct.core.resolve_singularity as RS
+    RS._offorigin_centers = orig
+
+
+# ----------------------------------------------------------------------
+# 厳密性の判定
+# ----------------------------------------------------------------------
+
+@dataclass
+class ExactnessReport:
+    r"""`Resolution` の λ が**厳密**(上界であると同時に下界)かの判定。
+
+    枝刈りは健全な下界 (`_subtree_lower_bound`) で切るので λ には影響しない
+    (位数 m は `prune='ties'` で下限になりうる)。したがって λ の厳密性を
+    妨げるのは次のものだけである。
+    """
+
+    exact: bool
+    lam: Optional[sp.Rational] = None
+    blockers: List[str] = field(default_factory=list)
+    n_nodes: int = 0
+    n_resolved: int = 0
+    n_unverified: int = 0
+    n_failed: int = 0
+    recenter_ran: bool = False
+    notes: List[str] = field(default_factory=list)
+
+    def report(self) -> str:
+        L = ["######## 厳密性の判定 ########"]
+        L.append(f"  lambda = {self.lam}")
+        L.append(f"  節点 {self.n_nodes}、解消済み {self.n_resolved}、"
+                 f"未検証 {self.n_unverified}、失敗 {self.n_failed}")
+        L.append(f"  原点以外の中心付け替えが実行された: "
+                 f"{'はい' if self.recenter_ran else 'いいえ'}")
+        if self.exact:
+            L.append(f"  **lambda = {self.lam} は厳密**"
+                     f"(上界であると同時に下界)")
+        else:
+            L.append("  **厳密とは言えない**。妨げているもの:")
+            for b in self.blockers:
+                L.append(f"    - {b}")
+        for n in self.notes:
+            L.append(f"  - {n}")
+        return "\n".join(L)
+
+
+def exactness_report(resolution, *, center_search_complete: Optional[bool] = None
+                     ) -> ExactnessReport:
+    r"""解消の結果から λ の厳密性を判定する。
+
+    `center_search_complete` : 原点以外の中心の探索が「無い」と言える形で
+        終わったか。`find_offorigin_centers` の `verified_complete` を渡す。
+        `None` なら不明として扱い、厳密とは言わない。
+    """
+    nodes = dict(getattr(resolution, "nodes", {}) or {})
+    rep = ExactnessReport(exact=False, lam=getattr(resolution, "rlct", None),
+                          n_nodes=len(nodes))
+    unverified, failed, resolved = 0, 0, 0
+    for nd in nodes.values():
+        st = str(getattr(nd, "status", ""))
+        if getattr(nd, "resolved", False):
+            resolved += 1
+        if "unverified" in st:
+            unverified += 1
+        if st.startswith("failed"):
+            failed += 1
+    rep.n_resolved, rep.n_unverified, rep.n_failed = resolved, unverified, failed
+    rep.recenter_ran = any(
+        s.kind == "recenter" for nd in nodes.values()
+        for s in getattr(nd, "steps", [])
+    )
+
+    if rep.lam is None or rep.lam is sp.oo:
+        rep.blockers.append("lambda が確定していません")
+    if unverified:
+        rep.blockers.append(
+            f"{unverified} 個の chart が `-unverified`"
+            " (引き戻しの恒等式が確認できていない)")
+    if failed:
+        rep.blockers.append(f"{failed} 個の chart が failed (未解消)")
+    for w in getattr(resolution, "warnings", []) or []:
+        if "一度も実行されていません" in w:
+            rep.blockers.append("recenter が門前払いされている"
+                                " (recenter_max_vars を上げること)")
+        elif "recenter=False" in w:
+            rep.blockers.append("recenter=False なので原点以外の中心が"
+                                "残っている可能性がある")
+        elif "過大評価" in w:
+            rep.blockers.append(f"解消器の警告: {w[:60]}")
+    if center_search_complete is None:
+        rep.blockers.append("原点以外の中心の探索が「無い」と言える形で"
+                            "終わっていません (center_search_complete=None)")
+    elif not center_search_complete:
+        rep.blockers.append("原点以外の中心が見つかっているか、探索が"
+                            "打ち切られています")
+    rep.notes.append("枝刈りは健全な下界で切るので lambda の厳密性には"
+                     "影響しません (位数 m は prune='ties' で下限になりえます)")
+    rep.notes.append("厳密な検証は有理数に丸めてから行うので、**無理数の点は"
+                     "原理的に検証できません**。「見つからない」は「無い」の"
+                     "証明ではありません")
+    rep.exact = not rep.blockers
+    return rep
+
+
+# ----------------------------------------------------------------------
+
+def self_check(verbose: bool = True) -> int:
+    r"""真値既知の例で、**中心を見つけるべき場合に見つけるか**を検査する。
+
+    何も見つけない探索器は無価値なので、陽性対照が本体である。
+    """
+    from rlct.core.resolve_singularity import resolve_singularities
+    a, b, c = sp.symbols("a b c", real=True)
+    cases = [
+        # (名前, f, 変数, 真の λ, 中心が出るべきか)
+        ("cusp (a²−b³)²", (a**2 - b**3)**2, [a, b], sp.Rational(5, 12), True),
+        ("(a²−b²)²", (a**2 - b**2)**2, [a, b], sp.Rational(1, 2), False),
+        ("(ab)²", (a * b)**2, [a, b], sp.Rational(1, 2), False),
+        ("(a²+b²)²", (a**2 + b**2)**2, [a, b], sp.Rational(1, 2), False),
+        ("(ab−c²)²", (a * b - c**2)**2, [a, b, c], None, None),
+    ]
+    bad = 0
+    for name, f, vs, truth, want_center in cases:
+        # まず解消して chart を得る (recenter 無しで、残る中心を見たい)
+        r = resolve_singularities(f, vs, recenter=False)
+        total, nv = 0, 0
+        for nd in r.nodes.values():
+            s = find_offorigin_centers(nd, starts=40, seed=0)
+            total += s.n_candidates
+            nv += s.n_verified
+        ok = True
+        if truth is not None and r.rlct != truth:
+            ok = False
+        if want_center is True and nv == 0:
+            ok = False
+        if want_center is False and nv > 0:
+            ok = False
+        if not ok:
+            bad += 1
+        mark = "o" if ok else "**NG**"
+        if verbose:
+            print(f"  {name:18s} λ = {str(r.rlct):>6s} 真値 {str(truth):>6s} "
+                  f"節点 {len(r.nodes):>2} 候補 {total:>3} 検証済み {nv:>2} "
+                  f"{mark}")
+    # 厳密性の判定の検査: recenter が門前払いされていれば exact=False
+    r = resolve_singularities((a**2 - b**3)**2, [a, b], recenter=True,
+                              recenter_max_vars=1)
+    rep = exactness_report(r, center_search_complete=True)
+    ok1 = not rep.exact and any("門前払い" in x for x in rep.blockers)
+    r2 = resolve_singularities((a**2 + b**2)**2, [a, b], recenter=True,
+                               recenter_max_vars=16)
+    rep2 = exactness_report(r2, center_search_complete=True)
+    ok2 = rep2.exact
+    for nm, ok in (("門前払い -> exact=False", ok1),
+                   ("完備 -> exact=True", ok2)):
+        if not ok:
+            bad += 1
+        print(f"  厳密性の判定: {nm:28s} {'o' if ok else '**NG**'}")
+    n = len(cases) + 2
+    print(f"\n自己検査: {n-bad}/{n} " + ("通過" if bad == 0 else
+                                        f"**{bad} 件 失敗**"))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(self_check())

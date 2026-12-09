@@ -19,6 +19,7 @@ from rlct.core.offorigin_search import (install, restore, exactness_report,
 
 TO = int(sys.argv[1]) if len(sys.argv) > 1 else 900
 STARTS = int(sys.argv[2]) if len(sys.argv) > 2 else 120
+MAXD = int(sys.argv[3]) if len(sys.argv) > 3 else 24
 P = lambda *a: print(*a, flush=True)
 
 
@@ -52,7 +53,8 @@ for tag, rc, rmv in (("recenter 無し (基準)", False, 4),
     signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(_TO()))
     signal.alarm(TO)
     try:
-        r = RS.resolve_singularities(K, V, recenter=rc, recenter_max_vars=rmv)
+        r = RS.resolve_singularities(K, V, recenter=rc, recenter_max_vars=rmv,
+                                     max_depth=MAXD)
         signal.alarm(0)
     except _TO:
         signal.alarm(0)
@@ -62,6 +64,23 @@ for tag, rc, rmv in (("recenter 無し (基準)", False, 4),
             P(f"  探索の呼び出し {st['calls']} 回、数値 {st['numeric']} 回、"
               f"見つかった点 {st['found']} 個")
             restore(orig)
+        continue
+    except RS.ResolutionFailure as e:
+        signal.alarm(0)
+        P(f"=== {tag}: ResolutionFailure ({time.time()-t0:.1f}s) ===")
+        # 分枝限定の途中結果を取り出す。bound は到達した上界、lower は
+        # 未解消 chart の健全な下界。両者が挟めば値の範囲が分かる。
+        P(f"  到達した上界 bound = {e.bound}、未解消 chart の下界 lower = {e.lower}")
+        P(f"  未解消 chart: {str(getattr(e, 'chart', None))[:60]}")
+        nrec = sum(1 for nd in (e.nodes or {}).values()
+                   for st in nd.steps if st.kind == "recenter")
+        P(f"  節点 {len(e.nodes or {})}、recenter 手数 {nrec}")
+        if rc:
+            st = RS._offorigin_centers.stats
+            P(f"  探索: 呼び出し {st['calls']} 回、見つかった点 {st['found']} 個、"
+              f"深さ上限で打ち切り {st.get('capped', 0)} 回")
+            restore(orig)
+        P("")
         continue
     except Exception as e:
         signal.alarm(0)

@@ -151,26 +151,37 @@ def find_offorigin_centers(chart, *, starts: int = 160, max_points: int = 4,
         if g == 0 or not g.free_symbols:
             continue
         grads = [sp.diff(g, v) for v in others]
-        # 数値最小化の対象 S = g^2 + sum (dg/dv)^2
-        S = sp.expand(g ** 2 + sum(d ** 2 for d in grads))
+        # S = g^2 + sum (dg/dv)^2 を**記号で展開してはいけない**。
+        # f_rest は 178 項あり、2 乗すると万単位になって lambdify が詰まる
+        # (実測: この展開のせいで 1 節点すら終わらなかった)。g と勾配を
+        # 別々に lambdify し、S とその勾配は数値で合成する。
+        #     dS/dv = 2 g g_v + 2 sum_w g_w g_wv
         try:
-            Sf = sp.lambdify(others, S, "numpy")
-            gradS = [sp.lambdify(others, sp.diff(S, v), "numpy")
-                     for v in others]
-        except Exception as e_:                                # noqa: BLE001
+            gf = sp.lambdify(others, g, "numpy")
+            gvf = [sp.lambdify(others, d, "numpy") for d in grads]
+            hessf = [[sp.lambdify(others, sp.diff(d, v2), "numpy")
+                      for v2 in others] for d in grads]
+        except Exception:                                      # noqa: BLE001
             out.rejected["lambdify 失敗"] = \
                 out.rejected.get("lambdify 失敗", 0) + 1
             continue
 
         def fun(x):
             try:
-                return float(Sf(*x))
+                gv = float(gf(*x))
+                gg = np.array([float(h(*x)) for h in gvf])
+                return gv * gv + float(gg @ gg)
             except Exception:                                  # noqa: BLE001
                 return 1e30
 
         def jac(x):
             try:
-                return np.array([float(gg(*x)) for gg in gradS])
+                gv = float(gf(*x))
+                gg = np.array([float(h(*x)) for h in gvf])
+                H = np.array([[float(hessf[i][j](*x))
+                               for j in range(len(x))]
+                              for i in range(len(x))])
+                return 2.0 * (gv * gg + H.T @ gg)
             except Exception:                                  # noqa: BLE001
                 return np.zeros(len(x))
 

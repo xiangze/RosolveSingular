@@ -275,6 +275,34 @@
 
 ---
 
+### 回帰スイートの既存の赤 6 件(**基底 500fad6 で既に赤**。2026-12-10 確認)
+
+`bench/regression.py --quick` は **201 OK / 6 FAIL**。6 件はすべて
+`newton_nondegenerate`(Newton 非退化の旧判定器)に関するもので、
+**基底コミット `500fad6` を git worktree で取り出して同じ検査を回し、
+同一の 6 件が赤になることを確認した** —— 今セッションの変更によるものでは
+ない。循環の修正前後でも
+
+    修正前: 7 FAIL (6 + import の循環) / 200 OK
+    修正後: **6 FAIL / 201 OK**   (6 件の内容は完全に同一)
+
+で、循環だけが消えている。
+
+| 検査 | 症状 |
+|---|---|
+| `nc: (1-y)^2 は refuted` | `status=unknown`(反例も出ない) |
+| `nc: (x-1)^2(y-1)^2 は refuted` | `status=unknown` |
+| `nc: y+1 は proved` | `status=unknown` |
+| `mutation: x^2+y^3 元は proved` | `status=unknown` |
+| `mutation: x^2+y^2+z^2 元は proved` | `status=unknown` |
+| `Groebner: フィルタの有無で非退化判定が変わらない` | 10 件食い違い(フィルタ有 `proved` / 無 `unknown`) |
+
+- [ ] **`newton_nondegenerate` を撤去して `newton_cert` に寄せる。**
+      後継は実装済み(面の列挙も凸包も不要、実コアで 0.4 秒、11/11)。
+      上の 6 件は旧判定器が `proved`/`refuted` を出せなくなっていることの
+      徴候で、撤去すればまとめて消える見込み。撤去前に `newton_cert` が
+      同じ 6 例で期待どおりの判定を出すかを確かめる。
+
 ## 5. 回帰テストと論文
 
 すべて解決または断念を決めた後に行う。

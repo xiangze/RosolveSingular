@@ -1,0 +1,40 @@
+// hs_center.sing
+LIB "primdec.lib";
+
+// 局所順序 ds（negative degree reverse lex）でリングを定義
+ring r = 0,(x,y),ds;
+
+// 例: 入力多項式（呼び出し側で置換）
+poly f = x2 + y3;
+
+// --- 1. ヤコビイデアル ---
+ideal J = jacob(f);
+
+// --- 2. 局所順序での標準基底 ---
+ideal G = std(J);
+
+// --- 3. 初期イデアル（leading monomial ideal） ---
+ideal LI = lead(G);
+
+// --- 4. Hilbert-Samuel 関数の計算 ---
+// 局所環 O/(x,y)^k の k 次の長さを k=1..K で計算
+int K = 12;
+intvec hs;
+for (int k = 1; k <= K; k++) {
+    ideal m^k = std(maxideal(k));       // (x,y)^k
+    ideal Jk = std(J + m^k);
+    // 長さ（ベクトル空間次元）を degree で計算
+    int d = degree(Jk);
+    hs = hs, d;
+}
+"HS:"; hs;
+
+// --- 5. 初期イデアルの最小指数から重み候補を抽出 ---
+// LI の生成元を列挙し、各単項式の指数を出力
+"LEADING_IDEAL:"; LI;
+matrix M = matrix(LI);
+"LI_MATRIX:"; M;
+
+// --- 6. 最小素成分（中心候補の定義イデアル） ---
+list minP = minAssGTZ(J);
+"MIN_PRIMES:"; minP;

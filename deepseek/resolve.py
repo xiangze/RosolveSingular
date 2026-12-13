@@ -66,7 +66,8 @@ resolve.py — 2変数実多項式の特異点解消とRLCT候補計算
 import sympy as sp
 import numpy as np
 from scipy.spatial import ConvexHull
-
+from bm_invariant import (Budget, BudgetError, has_singular,
+                          compute_invariant_bm, extract_centers_bm_budgeted)
 
 # ============ ユーティリティ ============
 def is_nonzero_real(expr, tol=1e-9):

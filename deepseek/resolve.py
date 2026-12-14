@@ -66,8 +66,9 @@ resolve.py — 2変数実多項式の特異点解消とRLCT候補計算
 import sympy as sp
 import numpy as np
 from scipy.spatial import ConvexHull
-from bm_invariant import (Budget, BudgetError, has_singular,
-                          compute_invariant_bm, extract_centers_bm_budgeted)
+from bm_invariant import (Budget, BudgetError, has_singular,extract_centers_bm_dispatch)
+                          
+import argparse
 
 # ============ ユーティリティ ============
 def is_nonzero_real(expr, tol=1e-9):
@@ -422,7 +423,10 @@ def blowup(f, x, y, center, u, v):
 
 # ============ メインの再帰解消 ============
 def resolve_with_linear_and_groebner(f, x, y, u, v,
-                                     depth=0, max_depth=5, history=None):
+                                     depth=0, max_depth=5, history=None,
+                                     strata_mode='default',
+                                     strata_budget_calls=12,
+                                     strata_budget_seconds=60.0):
     if history is None:
         history = []
     if depth > max_depth:
@@ -465,16 +469,21 @@ def resolve_with_linear_and_groebner(f, x, y, u, v,
                     depth+1, max_depth,
                     history + [{'linear_M': M, 'subs': subs}])
 
-    # ---- 優先度2: グレブナー基底による中心抽出 ----
-    G = groebner_basis_of_jacobian_ideal(f, x, y)
-    centers = extract_centers_from_groebner(G, x, y)
-    # Singular版を使う場合は上をコメントアウトし、下を有効化:
-    # centers = extract_centers_from_groebner_singular(f, x, y)
+    # ---- 優先度2: モード切替付き中心抽出 ----
+    budget = Budget(max_singular_calls=strata_budget_calls,
+                    max_seconds=strata_budget_seconds)
+    centers_info = extract_centers_bm_dispatch(
+        f, x, y, mode=strata_mode, budget=budget,
+        K=10, max_components=4)
+    history = history + [{'bm_budget_log': budget.log[:],
+                          'strata_mode': strata_mode}]
 
+    # Singular版を使う場合は上をコメントアウトし、下を有効化:
+    # centers_info = extract_centers_from_groebner_singular(f, x, y)
     groebner_results = []
-    for C in centers:
+    for C in centers_info:
         if C['type'] in ('axis_x', 'axis_y'):
-            continue  # 2次元では意味がない
+            continue
         charts = blowup(f, x, y, C, u, v)
         if all(ch['name'] == 'identity' for ch in charts):
             continue
@@ -482,21 +491,34 @@ def resolve_with_linear_and_groebner(f, x, y, u, v,
             f_new, jac = ch['f'], ch['jac']
             ord_f = order_along(f_new, u)
             ord_j = order_along(jac, u)
-            strict = sp.simplify(f_new / u**ord_f) if ord_f and ord_f > 0 else f_new
+            strict = (sp.simplify(f_new / u**ord_f)
+                      if ord_f and ord_f > 0 else f_new)
+            inv = C.get('inv', {})
             new_history = history + [{
                 'center_type': C['type'], 'weights': C['weights'],
+                'center_uncertain': C.get('uncertain', False),
+                'inv_depth': inv.get('computed_depth', 0),
+                'inv_normal_flat': inv.get('normal_flat'),
+                'inv_reason': inv.get('reason', ''),
                 'chart': ch['name'], 'ord_f': ord_f, 'ord_jac': ord_j}]
             sub = resolve_with_linear_and_groebner(
                 strict, u, v,
                 sp.Symbol(f'ug{depth}'), sp.Symbol(f'vg{depth}'),
-                depth+1, max_depth, new_history)
+                depth + 1, max_depth, new_history,
+                strata_mode=strata_mode,                       # ← 伝播
+                strata_budget_calls=strata_budget_calls,
+                strata_budget_seconds=strata_budget_seconds)
             for s in sub:
                 s.setdefault('outer', []).append({
                     'chart': ch['name'], 'ord_f': ord_f, 'ord_jac': ord_j,
-                    'source': 'groebner'})
+                    'source': 'bm_invariant',
+                    'center_uncertain': C.get('uncertain', False)})
+                if C.get('uncertain'):
+                    s['uncertain'] = True
                 groebner_results.append(s)
     if groebner_results and any(not s.get('degenerate') for s in groebner_results):
         return groebner_results
+    
 
     # ---- 優先度3: 退化面の法線による重み付きブローアップ ----
     if degen_faces:
@@ -517,7 +539,8 @@ def resolve_with_linear_and_groebner(f, x, y, u, v,
             sub = resolve_with_linear_and_groebner(
                 strict, u, v,
                 sp.Symbol(f'uw{depth}'), sp.Symbol(f'vw{depth}'),
-                depth+1, max_depth, new_history)
+                depth+1, max_depth, new_history,
+                strata_mode=strata_mode, strata_budget_calls=strata_budget_calls, strata_budget_seconds=strata_budget_seconds)
             for s in sub:
                 s.setdefault('outer', []).append({
                     'chart': ch['name'], 'ord_f': ord_f, 'ord_jac': ord_j,
@@ -567,7 +590,7 @@ def print_resolution(results, f=None):
 
 
 # ============ テスト ============
-if __name__ == "__main__":
+def test_old():
     x, y, u, v = sp.symbols('x y u v')
     tests = [
         ('x^2 + y^2 (非退化)',                          x**2 + y**2),
@@ -586,4 +609,38 @@ if __name__ == "__main__":
         res = resolve_with_linear_and_groebner(f, x, y, u, v, max_depth=3)
         print_resolution(res)
         print(f"  RLCT候補: {compute_rlct_candidates(res)}")
-        
+# ============ テスト ============        
+def main():
+    parser = argparse.ArgumentParser(
+        description='2変数多項式の特異点解消 + RLCT 候補計算')
+    parser.add_argument('--strata',
+                        choices=['default', 'use_fullcosupp', 'budget'],
+                        default='default',
+                        help='中心抽出の層化モード（default/use_fullcosupp/budget）')
+    parser.add_argument('--budget-calls', type=int, default=12,
+                        help='Singular 呼び出し回数の上限')
+    parser.add_argument('--budget-seconds', type=float, default=60.0,
+                        help='全体の秒数上限')
+    parser.add_argument('--max-depth', type=int, default=5)
+    args = parser.parse_args()
+
+    x, y, u, v = sp.symbols('x y u v')
+    tests = [
+        ('x^2+y^2 (孤立)',              x**2 + y**2),
+        ('(x+y)^2 (直線特異点)',        (x+y)**2),
+        ('x^2*y^2 (2直線交差)',         x**2 * y**2),
+        ('x^2*y^2 + x^3 (y軸特異点)',   x**2*y**2 + x**3),
+        ('x^2+y^3 (孤立・非退化)',      x**2 + y**3),
+    ]
+    for name, f in tests:
+        print(f"\n\n### {name} [strata={args.strata}] ###")
+        res = resolve_with_linear_and_groebner(
+            f, x, y, u, v, max_depth=args.max_depth,
+            strata_mode=args.strata,
+            strata_budget_calls=args.budget_calls,
+            strata_budget_seconds=args.budget_seconds)
+        print_resolution(res)
+        print(f"  RLCT候補: {compute_rlct_candidates(res)}")
+
+if __name__ == "__main__":
+    main()

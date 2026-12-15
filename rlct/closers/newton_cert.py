@@ -270,7 +270,7 @@ def optimal_weights(gens, variables, *, tries: int = 1, seed: int = 0,
 
 def newton_exact(gens, variables, *, verbose: bool = False,
                  max_basis: int = 120, max_terms: int = 20000,
-                 tries: int = 1, seed: int = 0) -> NewtonCert:
+                 tries: int = 1, seed: int = 0, sos_timeout: Optional[float] = None) -> NewtonCert:
     r"""τ を計算し、`λ = τ` の SOS 証明書を試す。
 
     gens  : fiber ideal の生成元 (K = Σ g_j²)
@@ -283,7 +283,7 @@ def newton_exact(gens, variables, *, verbose: bool = False,
     for tau_i, w_i, d_i in cands:
         c = _newton_exact_one(gens, variables, tau_i, w_i, d_i,
                               verbose=verbose, max_basis=max_basis,
-                              max_terms=max_terms)
+                              max_terms=max_terms, sos_timeout=sos_timeout)
         if c.status == "exact":
             if len(cands) > 1:
                 c.notes.append(f"τ を達成する重み {len(cands)} 個のうち"
@@ -300,7 +300,7 @@ def newton_exact(gens, variables, *, verbose: bool = False,
 
 
 def _newton_exact_one(gens, variables, tau, w, d, *, verbose: bool,
-                      max_basis: int, max_terms: int) -> NewtonCert:
+                      max_basis: int, max_terms: int, sos_timeout: Optional[float] = None) -> NewtonCert:
     cert = NewtonCert(tau=tau, weights=w, d=d)
     if tau is sp.oo:
         cert.status, cert.reason = "unknown", "生成元が空です"
@@ -350,7 +350,8 @@ def _newton_exact_one(gens, variables, tau, w, d, *, verbose: bool,
         print(f"  初期形式 {len(sp.Add.make_args(F))} 項、"
               f"Q = Σ z^k ({len(nz)} 変数)")
 
-    res = sos_minorant(F, variables, Q, verbose=verbose, max_basis=max_basis)
+    res = sos_minorant(F, variables, Q, verbose=verbose,
+                       max_basis=max_basis, timeout=sos_timeout)
     cert.sos = res
     if res.ok:
         cert.exact, cert.lam, cert.status = True, tau, "exact"

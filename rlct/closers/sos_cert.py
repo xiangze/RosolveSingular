@@ -58,6 +58,7 @@ API
 from __future__ import annotations
 
 import itertools
+import time
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -372,32 +373,87 @@ def is_sos(F, variables, *, verbose: bool = False,
                         max_basis=max_basis, c_fixed=sp.Integer(0))
 
 
-def _witness_zero(F, Q, variables):
-    """F - cQ < 0 となる点を安く探す。見つかれば SOS 以前に下界が偽。
+def _int_eval_table(expr, variables):
+    """多項式を (指数タプル, Fraction 係数) の列に落とす。
 
-    Q > 0 かつ F = 0 となる有理点を、座標を 0/±1 に振って探す。
+    0/±1 の格子点での評価を **sympy を通さずに**行うため。元の実装は
+    各点で `sp.expand(expr.subs(...))` を呼んでいたが、16 変数 81 項では
+    1 点あたり数ミリ秒かかり、3^12 = 531441 点で時間切れしなくなる
+    (実測: `relu 3-3-1 redundant n=8 T1` が 20 分以上返らなかった)。
     """
-    Fe, Qe = sp.expand(F), sp.expand(Q)
+    from fractions import Fraction
+    P = sp.Poly(sp.expand(expr), *variables)
+    out = []
+    for mon, co in zip(P.monoms(), P.coeffs()):
+        r = sp.Rational(co)
+        out.append((tuple(mon), Fraction(int(r.p), int(r.q))))
+    return out
+
+
+def _eval_at_pattern(table, pat):
+    """0/±1 の点での値。単項式は 0 を含めば 0、でなければ符号だけ。"""
+    from fractions import Fraction
+    tot = Fraction(0)
+    for mon, co in table:
+        v = 1
+        for e, x in zip(mon, pat):
+            if e:
+                if x == 0:
+                    v = 0
+                    break
+                if x < 0 and e % 2:
+                    v = -v
+        if v:
+            tot += co if v > 0 else -co
+    return tot
+
+
+def _witness_zero(F, Q, variables, *, max_patterns: int = 400_000,
+                  deadline: Optional[float] = None):
+    """`F = 0` かつ `Q > 0` となる 0/±1 の有理点を探す。
+
+    見つかれば `F >= c·Q` は `c > 0` では成立しえないので、SOS を試すまでも
+    なく偽である (**反証**)。
+
+    戻り値は `(点 または None, 状態)`。状態は
+
+      "found"  …… 反証が見つかった
+      "none"   …… 走査し切って見つからなかった
+      "budget" …… 点数または時間の予算で打ち切った
+
+    **"budget" と "none" を混ぜてはいけない。** 打ち切りは「反証が無い」
+    ことの証明ではないので、呼び出し側は SOS を試すだけで、退化の判定には
+    使えない。
+    """
+    variables = list(variables)
     n = len(variables)
-    seen = 0
-    for pat in itertools.product((0, 1, -1), repeat=min(n, 12)):
-        pat = list(pat) + [0] * (n - len(pat))
-        sub = {v: sp.Integer(p) for v, p in zip(variables, pat)}
-        qv = sp.expand(Qe.subs(sub))
-        if qv <= 0:
+    try:
+        tF = _int_eval_table(F, variables)
+        tQ = _int_eval_table(Q, variables)
+    except Exception:                                          # noqa: BLE001
+        return (None, "budget")        # Poly に落ちない: 判定を放棄する
+    k = min(n, 12)
+    count = 0
+    for pat in itertools.product((0, 1, -1), repeat=k):
+        count += 1
+        if count > max_patterns:
+            return (None, "budget")
+        if deadline is not None and (count & 0x3FF) == 0 \
+                and time.monotonic() > deadline:
+            return (None, "budget")
+        full = list(pat) + [0] * (n - k)
+        if _eval_at_pattern(tQ, full) <= 0:
             continue
-        fv = sp.expand(Fe.subs(sub))
-        if fv == 0:
-            return sub
-        seen += 1
-        if seen > 200_000:
-            break
-    return None
+        if _eval_at_pattern(tF, full) == 0:
+            return ({v: sp.Integer(x) for v, x in zip(variables, full)},
+                    "found")
+    return (None, "none")
 
 
 def sos_minorant(F, variables, Q, *, verbose: bool = False,
                  max_basis: int = 120, c_fixed=None,
-                 max_den: int = 10 ** 6) -> SOSResult:
+                 max_den: int = 10 ** 6,
+                 timeout: Optional[float] = None) -> SOSResult:
     r"""`F - c·Q` が SOS になる有理数 `c > 0` を探し、厳密な証明書を返す。
 
     F, Q : 多項式 (Q ⪰ 0 を想定。Q = 0 なら F 自身の SOS 判定)
@@ -410,10 +466,17 @@ def sos_minorant(F, variables, Q, *, verbose: bool = False,
     F = sp.expand(sp.sympify(F))
     Q = sp.expand(sp.sympify(Q))
     notes: List[str] = []
+    # **時間切れは「証明できなかった」であって「偽」ではない。** SOS 証明書が
+    # 出ないことは下界を上げないだけなので、打ち切っても健全である
+    # (z3 の unknown と同じ構え)。
+    deadline = (time.monotonic() + timeout) if timeout else None
 
     if Q != 0:
         # まず「F = 0 かつ Q > 0」の有理点を探す。あれば c > 0 は原理的に無理
-        w = _witness_zero(F, Q, variables)
+        w, wst = _witness_zero(F, Q, variables, deadline=deadline)
+        if wst == "budget":
+            notes.append("反証の走査を予算で打ち切りました "
+                         "(反証が無いことの証明ではありません)")
         if w is not None:
             return SOSResult(
                 ok=False, witness=w,
@@ -437,7 +500,17 @@ def sos_minorant(F, variables, Q, *, verbose: bool = False,
     if verbose:
         print(f"  単項式基底 {len(basis)} 個")
 
+    def expired() -> bool:
+        return deadline is not None and time.monotonic() > deadline
+
+    def _timeout_result() -> SOSResult:
+        return SOSResult(ok=False, notes=list(notes),
+                         reason="時間切れ (この基底では証明できなかった、"
+                                "という意味。非負性の反証ではない)")
+
     def attempt(c: sp.Rational) -> Optional[SOSResult]:
+        if expired():
+            return _timeout_result()
         target = sp.expand(F - c * Q)
         byexp, coeff = _gram_system(target, variables, basis)
         sol, free, idx, why = _solve_gram_affine(byexp, coeff, len(basis))
@@ -457,6 +530,8 @@ def sos_minorant(F, variables, Q, *, verbose: bool = False,
         else:
             subs, how = {}, "自由度なし (G は一意)"
         for attempt_i in range(4):
+            if expired():
+                return _timeout_result()
             G = _build_matrix(sol, idx, len(basis), subs=subs)
             G = G.applyfunc(lambda x: sp.nsimplify(x, rational=True)
                             if not x.is_Rational else x)
@@ -492,6 +567,8 @@ def sos_minorant(F, variables, Q, *, verbose: bool = False,
     lo, hi = sp.Rational(0), sp.Rational(1)
     best: Optional[SOSResult] = None
     for _ in range(12):
+        if expired():
+            return _timeout_result()
         res = attempt(hi)
         if res.ok:
             best = res

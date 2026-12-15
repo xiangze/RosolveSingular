@@ -179,7 +179,8 @@ def _pullback(K: sp.Expr, variables, R: sp.Matrix, ys) -> sp.Expr:
     return sp.expand(K.subs(sub, simultaneous=True))
 
 
-def _positive_on_octant(G: sp.Expr, ys, *, max_basis: int = 80) -> bool:
+def _positive_on_octant(G: sp.Expr, ys, *, max_basis: int = 80,
+                        sos_timeout: Optional[float] = 60.0) -> bool:
     r"""`G > 0` が閉象限 `[0,∞)^m` 全体で成り立つことを厳密に示す。
 
     `y_i ≥ 0 ⟺ y_i = u_i²` を使うと象限上の正値性が `R^m` 全体の正値性に
@@ -208,7 +209,8 @@ def _positive_on_octant(G: sp.Expr, ys, *, max_basis: int = 80) -> bool:
                          simultaneous=True))
     if H.is_number:
         return bool(sp.Rational(H) > 0)
-    r = sos_minorant(H, list(us), sp.Integer(1), max_basis=max_basis)
+    r = sos_minorant(H, list(us), sp.Integer(1),
+                     max_basis=max_basis, timeout=sos_timeout)
     return bool(r.ok)
 
 
@@ -718,7 +720,7 @@ def _cone_interior_weight(cone: Cone) -> Tuple[int, ...]:
 
 def cone_sos_lower(gens, variables, *, max_depth: int = 3,
                    max_cones: int = 32, max_basis: int = 120,
-                   verbose: bool = False) -> FanLower:
+                   verbose: bool = False, sos_timeout: Optional[float] = 60.0) -> FanLower:
     r"""錐ごとに SOS 証明書を当てて λ の**下界**を積み上げる。
 
     `claude/lambda-lower-bounds.md` §6 の「次の一手」の実装である。
@@ -832,7 +834,8 @@ def cone_sos_lower(gens, variables, *, max_depth: int = 3,
             out.certs.append(ConeCert(cone, w, reason="λ(Q) の LP が非有界"))
             continue
         ks = tuple(sorted({int(e) for m in even for e in m if e}))
-        res = sos_minorant(inw, variables, Q, max_basis=max_basis)
+        res = sos_minorant(inw, variables, Q, max_basis=max_basis,
+                           timeout=sos_timeout)
         cert = ConeCert(cone, w, lam_Q=lamQ, ok=bool(res.ok),
                         c=getattr(res, "c", None), ks=tuple(ks),
                         reason=(res.reason if not res.ok else "SOS 成立"))

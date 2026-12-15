@@ -642,6 +642,11 @@ def local_rlct_from_ideal(
     #: 上がらないだけなので健全。
     lojasiewicz_discharge: bool = False,
     lojasiewicz_timeout_ms: int = 20000,
+    #: SOS 証明書 (newton_cert / L6 / Łojasiewicz) の制限秒。**時間切れは
+    #: 「証明できなかった」であって「偽」ではない**ので、打ち切っても健全
+    #: (下界が上がらないだけ)。既定を入れるのは、ここに制限が無いと 1 項目で
+    #: 止まるため (実測: relu 3-3-1 redundant n=8 T1 が 20 分以上返らず)。
+    sos_timeout: Optional[float] = 60.0,
     # Singular の bfct の**打ち切り**。費用は (変数, 項数, 次数) のどれでも
     # 予測できない (claude/gate-calibration-and-est.md §0) ので、門は予測では
     # なく打ち切りである。実コアの単一生成元 (10 項・次数 4) は 20〜38 秒
@@ -818,7 +823,8 @@ def local_rlct_from_ideal(
         try:
             from rlct.closers.newton_cert import newton_exact
             with _timed("newton_cert"):
-                cert = newton_exact(core_gens, core_vars)
+                cert = newton_exact(core_gens, core_vars,
+                                    sos_timeout=sos_timeout)
             if cert.status == "exact" and cert.lam is not None:
                 if lam_core is None:
                     lam_core, m_core = sp.Rational(cert.lam), 1

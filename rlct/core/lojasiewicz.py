@@ -120,6 +120,7 @@ def initial_form_at(F, variables, point=None) -> Tuple[sp.Expr, Optional[int]]:
 
 def lojasiewicz_exponent(F, variables, point=None, *,
                          max_basis: int = 120,
+                         sos_timeout: Optional[float] = 60.0,
                          verbose: bool = False) -> LojaCert:
     r"""`F ≥ c‖z−p‖^m` を SOS で証明できるか試す。
 
@@ -147,7 +148,7 @@ def lojasiewicz_exponent(F, variables, point=None, *,
     try:
         from rlct.closers.sos_cert import sos_minorant
         r = sos_minorant(form, variables, Q, verbose=verbose,
-                         max_basis=max_basis)
+                         max_basis=max_basis, timeout=sos_timeout)
     except Exception as e:                                     # noqa: BLE001
         cert.reason = f"SOS 判定が走らなかった: {type(e).__name__}: {e}"[:140]
         return cert

@@ -456,7 +456,22 @@ def _pseudo_substitute(h, v, A, B, variables):
     return num
 
 
-def _eliminate_regular(gens, variables, verbose=False, *, pivot="orig"):
+#: 正則消去 1 段で許す予測項数。超える候補は**飛ばす**。
+#:
+#: 消去は 1 段ごとに項数を掛け算で増やす。実測 (`relu 1-4-2-1 dead n=12 T3`)
+#: では deg_v = 1 でも 741 -> 3918 -> **68175 項**と増え、1 回 135 秒かかって
+#: 事実上返らなくなった。
+#:
+#: **打ち切っても lambda は変わらない。** 消去した正則方向 1 本がちょうど 1/2
+#: を与えるのは等式なので、消さずに残せばその生成元はコアに回るだけで、
+#: 解消器がそこから同じ 1/2 を出す。変わるのは「正則で処理するかコアで処理
+#: するか」の分担だけで、値ではない。コアが重くなって予算切れになったとしても
+#: PartialResult が上界と証明書を返す。
+ELIM_MAX_TERMS = 20_000
+
+
+def _eliminate_regular(gens, variables, verbose=False, *, pivot="orig",
+                       max_terms: int = ELIM_MAX_TERMS, notes=None):
     """原点で微分が非零な生成元を使って正則方向を消去する。
 
     g = A*v + B で A(0) != 0 なら、局所環で A は単元なので v を消去でき、
@@ -472,8 +487,23 @@ def _eliminate_regular(gens, variables, verbose=False, *, pivot="orig"):
 
     while gens and variables:
         used = None
+        skipped = 0
         for _score, gi, v, A, B in _regular_candidates(
                 gens, variables, order=pivot):
+            # **やる前に大きさを予測して飛ばす。** 計算そのものが高いので
+            # 「作ってから大きければ捨てる」では間に合わない。
+            if max_terms:
+                try:
+                    _idx = {w: i for i, w in enumerate(variables)}
+                    _polys = [sp.Poly(h, *variables) for h in gens]
+                    _na = 1 if A.is_number else len(sp.Add.make_args(A))
+                    _nb = 1 if B.is_number else len(sp.Add.make_args(B))
+                    _pred = _estimate_blowup(_polys, gi, v, _idx, _na, _nb)
+                except Exception:                              # noqa: BLE001
+                    _pred = 0.0
+                if _pred > max_terms:
+                    skipped += 1
+                    continue
             new_gens = []
             ok = True
             for hj, h in enumerate(gens):
@@ -490,6 +520,12 @@ def _eliminate_regular(gens, variables, verbose=False, *, pivot="orig"):
             used = (gi, v, new_gens)
             break
         if used is None:
+            if skipped and notes is not None:
+                notes.append(
+                    f"正則消去を項数の上限 {max_terms} で打ち切りました "
+                    f"(候補 {skipped} 件を飛ばし、残りはコアに回しました)。"
+                    "**lambda は変わりません** —— 消さなかった正則方向は"
+                    "コアで同じ 1/2 を出します")
             break
         gi, v, new_gens = used
         variables = [w for w in variables if w is not v]
@@ -647,6 +683,9 @@ def local_rlct_from_ideal(
     #: (下界が上がらないだけ)。既定を入れるのは、ここに制限が無いと 1 項目で
     #: 止まるため (実測: relu 3-3-1 redundant n=8 T1 が 20 分以上返らず)。
     sos_timeout: Optional[float] = 60.0,
+    #: 正則消去 1 段で許す予測項数 (0 で無制限)。打ち切っても lambda は
+    #: 変わらず、正則で処理するかコアで処理するかの分担が変わるだけ。
+    elim_max_terms: int = ELIM_MAX_TERMS,
     # Singular の bfct の**打ち切り**。費用は (変数, 項数, 次数) のどれでも
     # 予測できない (claude/gate-calibration-and-est.md §0) ので、門は予測では
     # なく打ち切りである。実コアの単一生成元 (10 項・次数 4) は 20〜38 秒
@@ -753,7 +792,8 @@ def local_rlct_from_ideal(
     # --- 正則方向の消去 ----------------------------------------------
     with _timed("eliminate_regular"):
         core_gens, core_vars, regular = _eliminate_regular(
-            gens, variables, verbose=verbose, pivot=pivot)
+            gens, variables, verbose=verbose, pivot=pivot,
+            max_terms=elim_max_terms, notes=notes)
         core_gens = _linear_reduce(core_gens, core_vars)
     lam_reg = sp.Rational(len(regular), 2)
 

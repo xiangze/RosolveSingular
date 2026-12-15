@@ -71,7 +71,8 @@ from typing import Any, Dict, List, Optional
 import sympy as sp
 
 __all__ = ["Assumption", "PartialResult", "from_resolution",
-           "from_failure", "assumptions_from_warnings", "self_check"]
+           "from_failure", "from_route", "assumptions_from_warnings",
+           "self_check"]
 
 
 @dataclass
@@ -103,6 +104,11 @@ class PartialResult:
     n_open: int = 0                         # 下界を持たない未解消チャートの数
     assumptions: List[Assumption] = field(default_factory=list)
     budget: Optional[Dict[str, Any]] = None
+    #: 実際に効いていた上限 (max_charts, max_depth, ...)。**どの打ち切りが
+    #: この値を作ったか**を証明書に残すためのもの。
+    limits: Dict[str, Any] = field(default_factory=dict)
+    #: Łojasiewicz 由来の下界と証明書 (`rlct.core.lojasiewicz.attach` が入れる)
+    lojasiewicz: Optional[Dict[str, Any]] = None
     notes: List[str] = field(default_factory=list)
 
     # -- 判定 ----------------------------------------------------------
@@ -177,8 +183,10 @@ class PartialResult:
                 L.append(f"    参考: 条件つきの下界 {self.lower_conditional} "
                          "— 「解消が max_depth 以内で終わる」という**未検査の"
                          "仮定**に依存するので、下界として使ってはいけません")
-        L.append(f"  チャート {self.n_charts} 個 (解消済み {self.n_resolved}、"
-                 f"下界なしの未解消 {self.n_open})")
+        if self.n_charts or not self.reason.startswith("経路"):
+            L.append(f"  チャート {self.n_charts} 個 "
+                     f"(解消済み {self.n_resolved}、"
+                     f"下界なしの未解消 {self.n_open})")
         lj = self.lojasiewicz
         if lj:
             L.append("  --- Łojasiewicz の証明書 ---")
@@ -397,6 +405,46 @@ def from_resolution(res, *, assumptions=None, budget=None,
             and not any(n.startswith("無条件の下界は降格") for n in out.notes)):
         out.notes.append("完走したが下界が出ていません "
                          "(下界を持たない未解消チャートが残っています)")
+    return out
+
+
+def from_route(route: str, est=None, *, ground: Optional[str] = None,
+               assumptions=None, limits=None, notes=None) -> PartialResult:
+    r"""**解消器を通らなかった経路にも証明書を出す。**
+
+    `empty` / `dln` / `newton` / `newton_cert` / `squeeze` / `lc_filter` は
+    等号を与える経路なので部分解消の記録が無く、これまで証明書が一つも
+    付いていなかった (NN ベンチ全件で `cert=no`)。等号の**根拠**こそ
+    証明書に書くべきものなので、ここで作る。
+
+    `ground` は等号の根拠 (`_EXACT_ROUTES` の説明文)。与えられれば
+    `holds=True` の `Assumption` として載る —— 未検査の仮定と並べて
+    「何が確定していて何が確定していないか」を一目で見えるようにする。
+    """
+    out = PartialResult(reason=f"経路 '{route}'", n_charts=0, n_resolved=0,
+                        n_open=0, limits=dict(limits or {}),
+                        notes=list(notes or []),
+                        assumptions=list(assumptions or []))
+    if est is not None:
+        hi = getattr(est, "high", None)
+        lo = getattr(est, "low", None)
+        if hi is not None and getattr(hi, "value", None) is not None:
+            out.upper = sp.Rational(hi.value)
+        ev = est.exact_value() if hasattr(est, "exact_value") else None
+        if ev is not None:
+            out.exact = True
+            out.lower = sp.Rational(ev)
+            if out.upper is None:
+                out.upper = sp.Rational(ev)
+        elif lo is not None and getattr(lo, "value", None) is not None:
+            # 等号でない経路の下界は Est 側の根拠に従う。無条件かどうかは
+            # Est の種別が決めるので、ここでは条件つき欄に置かない。
+            if getattr(lo, "kind", None) == "lower":
+                out.lower = sp.Rational(lo.value)
+    if ground:
+        out.assumptions.append(Assumption(f"経路 '{route}' の等号", True,
+                                          ground))
+    out.demote_lower_if_unsound()
     return out
 
 

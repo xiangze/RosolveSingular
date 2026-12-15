@@ -1048,7 +1048,12 @@ def local_rlct_from_ideal(
         lam_core=lam_core,
         m_core=m_core,
         resolution=resolution,
-        partial=locals().get("partial"),
+        # **どの経路でも証明書を出す。** 解消器を通らなかった経路 (empty /
+        # dln / newton / ...) はこれまで partial=None で、等号の根拠が
+        # 証明書として残っていなかった (NN ベンチ全件 cert=no)。
+        partial=(locals().get("partial")
+                 or _route_certificate(core_route, est,
+                                       locals().get('kwargs'))),
         est=est,
         notes=notes,
     )
@@ -1070,6 +1075,21 @@ _EXACT_ROUTES = {
     "lc_filter": "lc_filter の U1 と L2 が一致",
     "newton_cert": "Newton/τ 証明書 (初期形式の単項和 minorant を SOS で保証)",
 }
+
+
+def _route_certificate(core_route, est, kwargs=None):
+    """解消器を通らなかった経路の証明書を作る。失敗しても None を返すだけ。"""
+    kwargs = kwargs or {}
+    try:
+        from rlct.core.partial import from_route
+        return from_route(
+            core_route, est,
+            ground=_EXACT_ROUTES.get(core_route),
+            limits={k: kwargs.get(k) for k in
+                    ("max_charts", "max_depth", "max_vars", "prune")
+                    if kwargs.get(k) is not None})
+    except Exception:                                          # noqa: BLE001
+        return None
 
 
 def _build_estimate(lam_reg, n_regular, lam_core, core_route, *,

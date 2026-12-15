@@ -9,10 +9,14 @@
     models/   モデルからファイバーイデアルを作る層
     export/   Lean への書き出し
 
-`import rlct` で closer への結線が済む (core.certify が
-closers.lemmas.install_subsolver を呼ぶ)。
+`import rlct` で結線が済む:
+  - core.certify が closers.lemmas.install_subsolver を呼ぶ
+  - core.subvariety_center が解消器に真っ直ぐ化を注入する
+    (部分多様体中心。解消器からそちらを import すると循環になるので注入)
 """
 from rlct.core import certify as _certify   # noqa: F401  (closer の結線)
+from rlct.core import subvariety_center as _sv
+_sv.install()                               # 部分多様体中心の結線
 from rlct.core.certify import (  # noqa: F401
     certify, rlct_certified, rlct_interval,
 )

@@ -120,7 +120,27 @@ def stratum_weights(SC, H: List[int], r: int, orb) -> List[np.ndarray]:
     return out
 
 
-def make_exact_data(n_data: int, n_in: int, seed: int = 1) -> np.ndarray:
+def make_exact_data(n_data: int, n_in: int, seed: int = 1, *,
+                    identity: bool = True) -> np.ndarray:
+    r"""列フルランクの整数データ。既定は単位行列。
+
+    **`X = I` は近似ではなく等価な入力である。** λ は `X` が列フルランクなら
+    不変(`n_data` 3〜24 で 4/4 一致を実測)だが、**費用は 2 桁変わる**。
+    (3,3,3) r=1 の遅い層で 449.6 s (24 点の乱数) / 648.9 s (乱数 3×3) に対し
+    **0.2 s (`I₃`)**。ミラー対の 277〜692 倍の時間差も `X = I` では消える。
+    詳細は `claude/elimination-pivot-cost.md`。
+
+    乱数の `X` が要るのは λ の `X` 非依存性そのものを検査するときだけ。
+    """
+    if identity:
+        X = np.zeros((n_data, n_in), dtype=float)
+        for i in range(min(n_in, n_data)):
+            X[i, i] = 1.0
+        if np.linalg.matrix_rank(X, tol=1e-12) != n_in:
+            raise RuntimeError(
+                f"n_data={n_data} が入力次元 {n_in} より小さいので"
+                f" 列フルランクにできません")
+        return X
     rng = np.random.default_rng(seed)
     for _ in range(400):
         X = rng.integers(-4, 5, size=(n_data, n_in)).astype(float)

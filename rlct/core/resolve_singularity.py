@@ -1075,6 +1075,97 @@ def _recenter(chart: Chart, point: Dict[sp.Symbol, sp.Expr], name: str) -> Chart
     )
 
 
+
+# ----------------------------------------------------------------------
+# 原点以外の中心が「正次元の座標部分空間」を成すときのブローアップ
+# ----------------------------------------------------------------------
+#: 部分多様体中心の**真っ直ぐ化**は上の層から注入される。
+#: `rlct/core/subvariety_center.py` が `Chart` などを使うので、ここから
+#: そちらを import すると循環になる (`bench/guards.py` の
+#: `階層: import に循環が無い` が落ちる。関数内 import も数えられる)。
+#: `install_subsolver` と同じ注入の形にしてある。
+_straighten_hook = None
+
+
+def install_straighten(fn):
+    """真っ直ぐ化の実装を注入する。前の値を返す(復元用)。"""
+    global _straighten_hook
+    old = _straighten_hook
+    _straighten_hook = fn
+    return old
+
+
+def straighten_installed() -> bool:
+    return _straighten_hook is not None
+
+
+def _try_straighten(chart: Chart, point, name: str, *, verbose: bool = False):
+    r"""中心軌跡が座標部分空間でないときに、中心の式を座標に変える。
+
+    実装は注入される(`rlct.core.subvariety_center.install()`)。注入されて
+    いなければ `None` を返し、呼び出し側は従来の点の平行移動に落ちる。
+    """
+    if _straighten_hook is None:
+        return None
+    try:
+        return _straighten_hook(chart, point, name, verbose=verbose)
+    except Exception:                                          # noqa: BLE001
+        return None
+
+
+def hull_center_indices(chart: Chart, points, *, require_vanish: bool = True):
+    r"""中心の集合のアフィン包が座標部分空間なら、その中心の添字集合を返す。
+
+    点の付け替えは**原理的に終わらない**。平行移動では不変量が減らず、解消済み
+    チャートは `f_rest(0) != 0` で重複度 0 なのに中心では消滅位数が 2 なので、
+    付け替えは不変量を **0 -> 2 に上げる**。実測では同じ中心を付け替え続けて
+    打ち切りになった。
+
+    実コアで中心の集合を測ると、**4 個の「点」が 1 本の直線に乗っていた**
+    (アフィン包の次元 1、固定座標 11 個、固定値はすべて 0、`f_rest` は包の上で
+    恒等的に 0)。1 点ずつ付け替えても終わらなかったのはこのためで、正しい中心は
+    **包そのもの**(= 部分多様体)である。
+
+    包が「固定値がすべて 0 の座標部分空間」なら、包に沿ったブローアップは
+    **中心 `J = 固定添字集合` の通常のブローアップと同一**なので、既存の
+    `_weighted_blowup_poly` 系がそのまま使える(Groebner も線形変換も不要)。
+
+    Returns
+    -------
+    J : 固定された座標の添字 (昇順) か None
+        None は「包が座標部分空間でない / 固定値が 0 でない /
+        `f_rest` が包の上で消えない」のいずれか。
+    """
+    if not points:
+        return None
+    gens = list(chart.gens)
+    n = len(gens)
+    rows = [[sp.Rational(pt.get(v, 0)) for v in gens] for pt in points]
+    fixed, free = [], []
+    for j in range(n):
+        vals = {r[j] for r in rows}
+        if len(vals) == 1:
+            if next(iter(vals)) != 0:
+                return None            # 固定値が 0 でない (平行移動が必要)
+            fixed.append(j)
+        else:
+            free.append(j)
+    if not free or len(fixed) <= 1:
+        return None                    # 包が点 (従来の付け替え) / 中心が取れない
+    # アフィン包の次元が動く座標の数と一致するか (= 包が座標部分空間)
+    if len(rows) > 1:
+        D = sp.Matrix([[rows[i][j] - rows[0][j] for j in range(n)]
+                       for i in range(1, len(rows))])
+        if D.rank() != len(free):
+            return None                # 包が座標に沿っていない
+    if require_vanish:
+        # f_rest が包の上で恒等的に 0 か (中心として正当であるための必要条件)
+        sub = {gens[j]: sp.Integer(0) for j in fixed}
+        if sp.expand(chart.f_rest().subs(sub, simultaneous=True)) != 0:
+            return None
+    return sorted(fixed)
+
+
 # ----------------------------------------------------------------------
 # 本体
 # ----------------------------------------------------------------------
@@ -1086,6 +1177,10 @@ def resolve_singularities(
     max_charts: int = 5000,
     recenter: Optional[bool] = None,
     recenter_max_vars: int = 4,
+    # 中心軌跡が座標部分空間でないとき (双曲線・錐など) に、中心の式を
+    # 座標に変える座標変換を試すか。対応範囲の外なら自動で従来の点の
+    # 平行移動に落ちるので、既定で有効にしてよい。
+    straighten: bool = True,
     smooth_coords: bool = True,
     drop_unit_factors: bool = True,
     center: str = "min",
@@ -1380,10 +1475,31 @@ def resolve_singularities(
                 continue
 
         # ---- 2. 中心の付け替え候補 --------------------------------
+        # 中心の集合が**正次元の座標部分空間**を成すときは、点の付け替えでは
+        # 終わらない (不変量が減らない) ので、包そのものを中心にブローアップする。
+        # そのときは `forced_center` に添字集合を入れ、下の 3 でこれを使う。
         recentered = []
+        forced_center = None
         if recenter and n <= recenter_max_vars:
-            for idx, pt in enumerate(_offorigin_centers(ch)):
-                recentered.append(_recenter(ch, pt, f"{ch.name}r{idx}"))
+            _pts = _offorigin_centers(ch)
+            forced_center = hull_center_indices(ch, _pts) if _pts else None
+            if forced_center is None:
+                for idx, pt in enumerate(_pts):
+                    # **中心軌跡が座標部分空間でないとき** (双曲線・錐など) は、
+                    # 中心の式を座標に変える座標変換を試す。成功すると中心が
+                    # 座標部分空間になるので、次の段で包に沿ったブローアップが
+                    # 使える。できなければ従来どおり点の平行移動に落とす。
+                    kid = None
+                    if straighten:
+                        kid = _try_straighten(ch, pt, f"{ch.name}z{idx}",
+                                              verbose=verbose)
+                    recentered.append(
+                        kid if kid is not None
+                        else _recenter(ch, pt, f"{ch.name}r{idx}"))
+            elif verbose:
+                print(f"  [subvar] {ch.name}: 中心 {len(_pts)} 個の包は "
+                      f"余次元 {len(forced_center)} の座標部分空間 -> "
+                      f"包に沿ってブローアップ")
 
         # ---- 2.4 キャッシュ ---------------------------------------
         # 以前に (証明付きで) 解いた局所データと同じなら、その値で閉じる。
@@ -1482,7 +1598,7 @@ def resolve_singularities(
         # ---- 3. 原点で単元 -> この chart は解消済み -----------------
         # 付け替え候補があっても、原点近傍の寄与は正当なので done に入れる
         # (入れないと lambda を過大評価する)。
-        if unit and recentered:
+        if unit and (recentered or forced_center is not None):
             done.append(ch)
             lam_c, m_c = ch.local_rlct()
             if lam_c is not sp.oo:
@@ -1498,7 +1614,7 @@ def resolve_singularities(
                 print(f"  [resolved] {ch.name}: lambda={lam_c}, m={m_c}"
                       f" (+ 付け替え {len(recentered)} 件)")
 
-        if unit and not recentered:
+        if unit and not recentered and forced_center is None:
             ch.resolved = True
             ch.status = "resolved"
             done.append(ch)
@@ -1551,8 +1667,9 @@ def resolve_singularities(
             continue
 
         # ---- 5. ブローアップ --------------------------------------
-        J = (_min_center(ch.poly, backend=lp_backend) if center == "min"
-             else _support_indices(ch.poly))
+        J = (forced_center if forced_center is not None else
+             (_min_center(ch.poly, backend=lp_backend) if center == "min"
+              else _support_indices(ch.poly)))
         if len(J) <= 1:
             # 1 変数しか現れないのに単元でない -> 正規化で単項式化済みのはず
             raise ResolutionFailure(
@@ -1606,6 +1723,11 @@ def resolve_singularities(
                     f"(変数 {n} 個の組合せ爆発)。max_charts を上げるか変数を減らしてください。",
                     chart=ch,
                     reason="max_charts",
+                    # **途中の木と incumbent を必ず渡す。** これが無いと
+                    # 予算切れのときに `rlct/core/partial.py` が上界を
+                    # 何も作れない (実測: max_charts=3 で 0/0 チャート)。
+                    bound=(None if bound == float("inf") else bound),
+                    nodes=dict(nodes),
                 )
             new_poly = _weighted_blowup_poly(ch.poly, i, J, w, sgn)
             new_k = _weighted_pushforward(ch.k, i, J, w)
@@ -1710,6 +1832,18 @@ def resolve_singularities(
         warnings.append(
             "prune='ties': 同値の部分木を枝刈りしました。lambda は正しいですが、"
             "位数 m は下限 (真の値以下) の可能性があります。"
+        )
+    # recenter は `recenter and n <= recenter_max_vars` で門前払いされるので、
+    # フラグだけ見た警告では「True にしたのに探索が一度も走っていない」場合を
+    # 取りこぼす。2026-12-02 にこれで誤読したため、実際に適用可能だったかを見る。
+    _rc_gated = bool(recenter) and n > recenter_max_vars
+    if _rc_gated:
+        warnings.append(
+            f"recenter=True ですが変数 {n} 本が recenter_max_vars="
+            f"{recenter_max_vars} を超えるため、**原点以外の中心の付け替えは"
+            "一度も実行されていません**。例外因子上の原点以外に非正規交差点"
+            "が残る場合、lambda を過大評価している可能性があります。"
+            " recenter_max_vars を上げてください。"
         )
     if not recenter:
         warnings.append(

@@ -39,7 +39,47 @@ class GuardResult:
 # ----------------------------------------------------------------------
 # 1. 判定器そのものの負のテスト
 # ----------------------------------------------------------------------
+def _z3_missing() -> bool:
+    """z3 が無いか。
+
+    README は z3-solver を必須と書いており (「z3 が無いと証明できません」)、
+    無いと `normal_crossing_on_box` は一律 'unknown' を返す。それを**赤**で
+    報告すると「既知の失敗 6 件」に見えてしまい、本物の退行と区別できない。
+    依存の欠落は**スキップ**として報告する。
+    """
+    try:
+        import z3                                              # noqa: F401
+        return False
+    except Exception:                                          # noqa: BLE001
+        return True
+
+
+#: z3 が無いと 'unknown' しか返せない検査
+_Z3_DEPENDENT = ("nc: (1-y)^2 は refuted",
+                 "nc: (x-1)^2(y-1)^2 は refuted",
+                 "nc: y+1 は proved",
+                 "mutation: x^2+y^3 元は proved",
+                 "mutation: x^2+y^2+z^2 元は proved",
+                 "Groebner: フィルタの有無で非退化判定が変わらない")
+
+
+def _mask_z3(res: List[GuardResult]) -> List[GuardResult]:
+    """z3 が無いときだけ、z3 依存の検査を赤からスキップに落とす。"""
+    if not _z3_missing():
+        return res
+    names = set(_Z3_DEPENDENT)
+    return [GuardResult(r.name, True,
+                        "スキップ: z3-solver が無い "
+                        "(pip install z3-solver。README 参照)")
+            if (r.name in names and not r.ok) else r
+            for r in res]
+
+
 def negative_tests() -> List[GuardResult]:
+    return _mask_z3(_negative_tests_rest())
+
+
+def _negative_tests_rest() -> List[GuardResult]:
     x, y, z = sp.symbols("x y z", real=True)
     B2 = Box((sp.Integer(1), sp.Integer(1)))
     out: List[GuardResult] = []
@@ -149,6 +189,10 @@ def _perturb_phi(res):
 
 
 def mutation_tests(timeout_ms: int = 8000) -> List[GuardResult]:
+    return _mask_z3(_mutation_tests_rest(timeout_ms))
+
+
+def _mutation_tests_rest(timeout_ms: int = 8000) -> List[GuardResult]:
     """帳簿を壊したら証明書が proved を返さなくなることを確認する。
 
     chart を落とす変異だけは、落とした chart が最小値を与えていなければ
@@ -1001,6 +1045,10 @@ def flint_factor_tests() -> List[GuardResult]:
 
 
 def groebner_filter_tests() -> List[GuardResult]:
+    return _mask_z3(_groebner_filter_tests_rest())
+
+
+def _groebner_filter_tests_rest() -> List[GuardResult]:
     r"""**Groebner 非退化フィルタの健全性の向き** (`certify`)。
 
     このフィルタは Rabinowitsch のトリックで「**複素**トーラス上に

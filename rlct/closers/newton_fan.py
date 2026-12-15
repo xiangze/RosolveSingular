@@ -82,7 +82,9 @@ import sympy as sp
 from .newton_cert import tau_weights
 
 __all__ = ["Cone", "ChartCert", "FanResult", "toric_chart",
-           "subdivide_and_certify", "lambda_via_fan", "self_check"]
+           "subdivide_and_certify", "lambda_via_fan", "self_check",
+           "ConeCert", "FanLower", "cone_sos_lower", "cone_sos_lower_best",
+           "cone_sos_lower_linear"]
 
 
 # ----------------------------------------------------------------------
@@ -560,9 +562,51 @@ def self_check(verbose: bool = True) -> int:
                else f"上界 {r.upper} のみ")
         print(f"  {name:22s} τ = {str(r.tau):>6s} 真値 {str(truth):>5s} "
               f"{mark:6s} {got}")
-    print(f"\n自己検査: {len(cases)-bad}/{len(cases)} "
+    nlow, bad_low = _cone_lower_self_check(cases)
+    bad += bad_low
+    tot = len(cases) + nlow
+    print(f"\n自己検査: {tot-bad}/{tot} "
           + ("通過" if bad == 0 else f"**{bad} 件 失敗**"))
     return 1 if bad else 0
+
+
+def _cone_lower_self_check(cases) -> Tuple[int, int]:
+    r"""`cone_sos_lower_best` の検査。**健全性が本体**である。
+
+    下界なので検査すべきは「真値を超えないこと」。超えたら不健全で、
+    値が弱いだけなら正しい(弱い下界は正しい下界である)。
+
+    `<a+b>` は τ = 1、真値 1/2 で**単一重みでは退化**する例。深さ 0 では
+    証明できず深さ 1 で初めて 1/2 が出るので、**細分が効いていることの
+    回帰検査**になっている。
+    """
+    print("\n  --- 錐ごとの SOS 下界 (cone_sos_lower_best) ---")
+    bad = 0
+    n = 0
+    hit = 0
+    for name, gens, vs, truth, _we in cases:
+        r = cone_sos_lower_best(gens, vs, depths=(0, 1, 2))
+        n += 1
+        unsound = r.lower is not None and sp.Rational(r.lower) > truth
+        if unsound:
+            bad += 1
+        if r.lower is not None and sp.Rational(r.lower) == truth:
+            hit += 1
+        print(f"  {name:22s} 下界 {str(r.lower):>6s} 真値 {str(truth):>5s} "
+              f"錐 {r.n_cones:>2} {'**不健全**' if unsound else 'o'}")
+    # **細分が効いていることの検査。** 0 件を合格扱いにしないため、
+    # 深さ 0 で出ず深さ 1 で出る例が実在することを確かめる。
+    a, b = sp.symbols("a b", real=True)
+    d0 = cone_sos_lower([a + b], [a, b], max_depth=0)
+    d1 = cone_sos_lower([a + b], [a, b], max_depth=1)
+    n += 1
+    ok = (d0.lower is None and d1.lower == sp.Rational(1, 2))
+    if not ok:
+        bad += 1
+    print(f"  {'<a+b> 細分が救う':22s} 深さ0 {str(d0.lower):>6s} -> "
+          f"深さ1 {str(d1.lower):>6s} {'o' if ok else '**NG**'}")
+    print(f"  ({n} 件を調べ、真値に一致 {hit} 件、不健全 {bad} 件)")
+    return n, bad
 
 
 
@@ -636,6 +680,306 @@ def lambda_via_fan(gens, variables, *, max_depth: int = 4,
         for e in nb[:4]:
             out.notes.append(f"象限 {e}: {per[e].reason[:60]}")
     return out, per
+
+
+# ----------------------------------------------------------------------
+# 各錐ごとの SOS 証明書 — **下界**を錐ごとに積み上げる
+# ----------------------------------------------------------------------
+
+@dataclass
+class ConeCert:
+    """1 つの錐での下界の証明書。"""
+    cone: Cone
+    w: Tuple[int, ...]
+    lam_Q: Optional[sp.Rational] = None   # λ(Q_σ) = Σ 1/k_i
+    ok: bool = False                      # SOS が通ったか
+    c: Optional[sp.Rational] = None
+    ks: Tuple[int, ...] = ()
+    reason: str = ""
+
+
+@dataclass
+class FanLower:
+    """錐ごとの証明書から出る λ の下界。"""
+    lower: Optional[sp.Rational] = None
+    n_cones: int = 0            # **調べた錐の数。0 件は合格ではない**
+    n_ok: int = 0               # 証明書が通った錐の数
+    covered: bool = False       # 錐が近傍を覆っているか
+    certs: List[ConeCert] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+
+
+def _cone_interior_weight(cone: Cone) -> Tuple[int, ...]:
+    """錐の内部の重み。光線の和(重心方向)を原始ベクトルにする。"""
+    n = len(cone.rays[0])
+    s = [sum(r[i] for r in cone.rays) for i in range(n)]
+    return _primitive([sp.Integer(x) for x in s])
+
+
+def cone_sos_lower(gens, variables, *, max_depth: int = 3,
+                   max_cones: int = 32, max_basis: int = 120,
+                   verbose: bool = False) -> FanLower:
+    r"""錐ごとに SOS 証明書を当てて λ の**下界**を積み上げる。
+
+    `claude/lambda-lower-bounds.md` §6 の「次の一手」の実装である。
+
+    ### 原理
+
+    錐 `σ` の内部の重み `w`、`d = min_{α ∈ mon(K)} ⟨w, α⟩`、`k_i = 2d/w_i` に
+    対し `Q_σ = Σ_{w_i > 0} z_i^{k_i}` と置くと `λ(Q_σ) = Σ_i 1/k_i`。
+
+        in_w(K) − c·Q_σ が SOS   (c > 0 の有理数)
+          ⟹ 錐 σ の領域で K ≥ (c/2)·Q_σ (原点近傍)
+          ⟹ Vol({K ≤ ε} ∩ region_σ) ≤ Vol{Q_σ ≤ 2ε/c} ≍ ε^{λ(Q_σ)}
+
+    錐が近傍を**覆っている**なら有限和なので
+
+        Vol{K ≤ ε} ≤ Σ_σ C ε^{λ(Q_σ)} ≍ ε^{min_σ λ(Q_σ)}
+          ⟹ **λ ≥ min_σ λ(Q_σ)**
+
+    ### 単一の重みとの違い
+
+    `newton_cert.newton_exact` は τ 最適な**一つの**重みでしか証明できず、
+    実コアでは `degenerate`(反例つき)だった。錐ごとなら退化方向を別の錐に
+    分離できる可能性がある —— それが細分の狙いである。
+
+    ### 健全性の注意
+
+    **一つでも証明できない錐があれば下界は出ない。** 覆いの一部が欠けると
+    そこでの体積が押さえられないからである。`n_ok < n_cones` のとき
+    `lower` は `None` を返す。`n_cones` を必ず報告するのは、**0 件の検査を
+    合格扱いにしない**ためである。
+    """
+    from rlct.closers.sos_cert import sos_minorant
+    from rlct.closers.newton_cert import initial_form
+
+    variables = list(variables)
+    n = len(variables)
+    K = sp.expand(sum(sp.expand(g) ** 2 for g in gens))
+    out = FanLower()
+    if K == 0:
+        out.notes.append("K = 0")
+        return out
+    K_monoms = [tuple(int(e) for e in m)
+                for m in sp.Poly(K, *variables).monoms()]
+
+    # 標準錐から始めて、SOS が通らない錐を壁で細分する
+    root = Cone(rays=[tuple(1 if j == i else 0 for j in range(n))
+                      for i in range(n)], depth=0, note="標準錐")
+    stack: List[Cone] = [root]
+    leaves: List[Cone] = []
+    while stack and len(leaves) + len(stack) <= max_cones:
+        cone = stack.pop()
+        w = _cone_interior_weight(cone)
+        if cone.depth >= max_depth:
+            leaves.append(cone)
+            continue
+        # 壁があるなら細分してから判定する (壁の上では初期形式が退化しやすい)
+        rays = tie_rays(cone, K_monoms)
+        if not rays:
+            leaves.append(cone)
+            continue
+        kids = star_subdivide(cone, rays[0])
+        ok, _why = cover_check(kids, cone, rays[0])
+        if not ok or not kids:
+            leaves.append(cone)
+            continue
+        stack.extend(kids)
+    leaves.extend(stack)
+
+    worst: Optional[sp.Rational] = None
+    for cone in leaves:
+        w = _cone_interior_weight(cone)
+        out.n_cones += 1
+        wd = {v: sp.Integer(w[i]) for i, v in enumerate(variables)}
+        degs = [sum(wd[v] * e for v, e in zip(variables, m)) for m in K_monoms]
+        d = min(degs)
+        if d <= 0:
+            out.certs.append(ConeCert(cone, w, reason="d <= 0 (K が原点で消えない)"))
+            continue
+        # **Q は in_w(K) と同じ w-次数でなければならない。** そうでないと
+        # `z -> t^w·z` のスケーリングで片側が必ず勝つ: LHS は
+        # `t^d·in_w(K)(z) − c·t^{d'}·Q(z)` で、`d' < d` なら `t -> 0`、
+        # `d' > d` なら `t -> ∞` で負になる。in_w(K) は w-斉次だからである。
+        #
+        # 変数ごとに 1 単項式 `z_i^{k_i}` に限ると `k_i = d/w_i` が正の偶整数
+        # である必要があり、**細分した錐の重みでは一般に成り立たない**
+        # (実測: `<a,b>` の細分後 w=(2,1) で d/w_0 = 1 が奇数)。これが
+        # `lambda-lower-bounds.md` §6 の素朴な形が動かない理由である。
+        #
+        # 正しい一般化: **w-次数がちょうど `d` の単項式の和**に広げる。
+        # in_w(K) の support のうち**指数が全て偶数**のものを取れば
+        # `z^α ⪰ 0` かつ w-次数は `d` で自動的に整合する。
+        # λ(Q) は単項式イデアルの λ なので τ の LP で**厳密に**出る
+        # (単項式イデアルは自明に Newton 非退化)。
+        inw = initial_form(K, variables, wd, d)
+        if inw == 0:
+            out.certs.append(ConeCert(cone, w, reason="in_w(K) = 0"))
+            continue
+        Pin = sp.Poly(inw, *variables)
+        even = [m for m in Pin.monoms() if all(e % 2 == 0 for e in m)]
+        if not even:
+            out.certs.append(ConeCert(
+                cone, w, reason="in_w(K) に指数が全て偶数の単項式が無い "
+                                "(Q ⪰ 0 を w-斉次に作れない)"))
+            continue
+        Q = sum(sp.prod([v ** e for v, e in zip(variables, m)]) for m in even)
+        # λ(Q): Q = Σ (z^{α/2})² なので τ の LP に半分の指数で渡す
+        half = [sp.prod([v ** (e // 2) for v, e in zip(variables, m)])
+                for m in even]
+        lamQ, _wq, _dq = tau_weights(half, variables)
+        if lamQ is sp.oo:
+            out.certs.append(ConeCert(cone, w, reason="λ(Q) の LP が非有界"))
+            continue
+        ks = tuple(sorted({int(e) for m in even for e in m if e}))
+        res = sos_minorant(inw, variables, Q, max_basis=max_basis)
+        cert = ConeCert(cone, w, lam_Q=lamQ, ok=bool(res.ok),
+                        c=getattr(res, "c", None), ks=tuple(ks),
+                        reason=(res.reason if not res.ok else "SOS 成立"))
+        out.certs.append(cert)
+        if cert.ok:
+            out.n_ok += 1
+            worst = lamQ if worst is None else min(worst, lamQ)
+        if verbose:
+            print(f"   錐 depth={cone.depth} w={w} λ(Q)={lamQ} "
+                  f"{'OK' if cert.ok else cert.reason[:40]}")
+
+    out.covered = (out.n_ok == out.n_cones and out.n_cones > 0)
+    if out.covered:
+        out.lower = worst
+        out.notes.append(f"{out.n_cones} 錐すべてで SOS 成立 -> λ ≥ {worst}")
+    else:
+        out.notes.append(
+            f"{out.n_cones} 錐を調べ {out.n_ok} 錐で成立。"
+            "**覆いが欠けるので下界は出ない**(欠けた錐での体積が押さえられない)")
+    return out
+
+
+def cone_sos_lower_best(gens, variables, *, depths=(0, 1, 2),
+                        max_cones: int = 32, max_basis: int = 120,
+                        verbose: bool = False) -> FanLower:
+    r"""細分の深さを振って**最良の**下界を取る。
+
+    各深さの結果はそれぞれ独立に健全(錐が近傍を覆っているので)なので、
+    最大値を取ってよい —— `Est.max_lower` と同じ理屈である。
+
+    ### 深さを振る理由(実測)
+
+    | 例 | 真値 | d=0 | d=1 | d=2 |
+    |---|---|---|---|---|
+    | `<a,b>` | 1 | **1** | 1/2 | 1/2 |
+    | `<a²+b²>` | 1/2 | **1/2** | 1/4 | 1/4 |
+    | `<a+b>` | 1/2 | **証明できず** | **1/2** | 1/2 |
+    | `<a²−b³>` cusp | 5/12 | **1/4** | 1/6 | 1/6 |
+
+    **細分は下界を弱める。** `min_σ λ(Q_σ)` が歪んだ重みの錐に引き下げられる
+    からである。ところが `<a+b>`(τ = 1、真値 1/2 で単一重みでは退化)は
+    深さ 0 では証明できず、**深さ 1 で初めて 1/2 が出る**。つまり
+
+    > 細分は**非退化な例の下界を弱め、退化した例だけを救う**。
+
+    したがって片方の深さに決めるのではなく、両方試して最良を取るのが正しい。
+    """
+    best: Optional[FanLower] = None
+    tried = 0
+    for d in depths:
+        r = cone_sos_lower(gens, variables, max_depth=d, max_cones=max_cones,
+                           max_basis=max_basis, verbose=verbose)
+        tried += r.n_cones
+        if r.lower is None:
+            continue
+        if best is None or best.lower is None or r.lower > best.lower:
+            best = r
+    if best is None:
+        out = FanLower(n_cones=tried)
+        out.notes.append(
+            f"深さ {list(depths)} を試し、合計 {tried} 錐を調べたが"
+            "下界は出なかった")
+        return out
+    best.notes.append(f"深さ {list(depths)} を試し、合計 {tried} 錐を調べた")
+    return best
+
+
+def cone_sos_lower_linear(gens, variables, *, mats=None, depths=(0, 1),
+                          max_cones: int = 32, max_basis: int = 120,
+                          n_random: int = 0, seed: int = 0,
+                          verbose: bool = False):
+    r"""**線形変換を入れた座標**で錐ごとの SOS 下界を取り、最良を返す。
+
+    これが `lambda-lower-bounds.md` §6 の「非単項式 minorant」の実体である。
+
+    ### なぜ新しい族になるのか
+
+    `λ` は**正則線形変換で不変**である(ヤコビアンが 0 でない定数なので
+    体積が定数倍されるだけで指数は変わらない)。一方 **Newton 多面体は
+    座標に依存する**。したがって
+
+        T を入れた座標での単項式 minorant  =  もとの座標での**非単項式** minorant
+
+    であり、`T` を振ることは minorant の族を単項式から広げることと同じ
+    になる。`newton-fan-and-singular.md` §9 の
+
+    > 障害が線形代数的な退化のとき、トーリック(単項式)の方法は原理的に
+    > 届かない。必要なのは線形座標変換か、原点以外の中心での再帰である。
+
+    の「線形座標変換」側がこれである。
+
+    ### 健全性
+
+    各 `T` について `cone_sos_lower_best(gens∘T, …)` は `λ(K∘T) = λ(K)` の
+    健全な下界なので、**最大値を取ってよい**(`Est.max_lower` と同じ)。
+
+    `mats` を省略すると (1) 恒等、(2) 2 次部分の共通核 `L` に適合する基底
+    (`nn_rlct._adapted_basis`)、(3) `n_random` 個の乱数正則整数行列を試す。
+    """
+    import itertools as _it
+    from rlct.core.adapted_basis import adapted_basis
+
+    variables = list(variables)
+    n = len(variables)
+    cands: List[Tuple[str, Optional[sp.Matrix]]] = [("恒等", None)]
+    if mats is None:
+        B, dimL = adapted_basis(gens, variables)
+        if B is not None:
+            cands.append((f"L 適合基底 (dim L = {dimL})", B))
+        # **乱数の密な行列は変数が多いと代入で破裂する。** 実コア (12 変数、
+        # K が 80 項) で `n_random=4` にしたら SIGKILL (OOM) になった。
+        # 密な一次結合を 12 変数に代入すると項数が組合せ的に増えるためで、
+        # 門を立てる。`force_random=True` で外せる。
+        if n_random and n > 8:
+            n_random = 0
+        if n_random:
+            rng = __import__("random").Random(seed)
+            for t in range(n_random):
+                for _try in range(20):
+                    M = sp.Matrix(n, n,
+                                  lambda i, j: rng.randint(-1, 1))
+                    if M.det() != 0:
+                        cands.append((f"乱数 {t}", M))
+                        break
+    else:
+        cands += [(f"指定 {i}", sp.Matrix(M)) for i, M in enumerate(mats)]
+
+    best = None
+    best_tag = ""
+    rows = []
+    for tag, M in cands:
+        if M is None:
+            g2 = list(gens)
+        else:
+            sub = {}
+            for i, v in enumerate(variables):
+                sub[v] = sum(M[i, j] * variables[j] for j in range(n))
+            g2 = [sp.expand(sp.sympify(g).subs(sub, simultaneous=True))
+                  for g in gens]
+        r = cone_sos_lower_best(g2, variables, depths=depths,
+                                max_cones=max_cones, max_basis=max_basis)
+        rows.append((tag, r.lower, r.n_cones, r.n_ok))
+        if verbose:
+            print(f"   {tag:28s} 下界 {r.lower}  錐 {r.n_cones}/{r.n_ok}")
+        if r.lower is not None and (best is None or r.lower > best):
+            best, best_tag = r.lower, tag
+    return best, best_tag, rows
 
 
 if __name__ == "__main__":

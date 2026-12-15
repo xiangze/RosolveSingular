@@ -118,7 +118,10 @@ class LocalRLCT:
     lam_core: sp.Rational = sp.Integer(0)
     m_core: int = 1
     resolution: Optional[Resolution] = None
+    #: 予算切れのときの部分解消の結果 (上界・無条件の下界・仮定・予算の記録)
+    partial: Optional[object] = None
     core_route: str = ""      # 'resolve' | 'newton' | 'empty'
+    est: Optional["Interval"] = None   # 種別つきの [下界, 上界]
     notes: List[str] = field(default_factory=list)
 
     def report(self) -> str:
@@ -129,6 +132,15 @@ class LocalRLCT:
                  + f",  位数 m = {self.multiplicity}")
         L.append(f"  内訳: 正則方向 {len(self.regular_vars)} 本 -> {self.lam_regular}"
                  f"  +  コア -> {self.lam_core} (m={self.m_core})")
+        if getattr(self, "partial", None) is not None:
+            L.append("  --- 部分解消 (予算切れ) ---")
+            L.append("\n".join("  " + x for x in
+                                self.partial.report().splitlines()))
+        if self.est is not None:
+            # **値の種別を必ず出す。** 上界が何個一致しても下界にはならない
+            # (6 回目の誤りがこれだった)。
+            L.append("  --- 種別つきの判定 ---")
+            L.append(self.est.report())
         L.append(f"  変数: 初期 {self.n_vars_initial}"
                  f" -> 自由 {len(self.free_vars)} 除去"
                  f" -> ゲージ固定 {len(self.gauge_fixed)}"
@@ -296,7 +308,7 @@ def _gauge_fix(symmetry_vectors, variables):
     return pivot_vars, list(pivots[:used_rows])
 
 
-def _regular_candidates(gens, variables):
+def _regular_candidates(gens, variables, *, order="orig"):
     """原点で正則な (生成元, 変数) の候補を、安い順に並べて返す。
 
     g = A*v + B (A, B は v を含まない) と書け、**A が原点で非零**なら、
@@ -339,8 +351,54 @@ def _regular_candidates(gens, variables):
             nb = 1 if B.is_number else len(sp.Add.make_args(B))
             out.append(((0 if A.is_number else 1, na * nb, na + nb), gi, v, A, B))
     out.sort(key=lambda t: t[0])
+    if order == "cheap":
+        return _reorder_cheap(out, gens, variables)
     return out
 
+
+def _estimate_blowup(polys, gi, v, idx, na, nb):
+    """_pseudo_substitute が作る式の項数の見積もり。
+
+    A^d h(-B/A) = sum_e c_e (-B)^e A^(d-e)   (d = deg_v h)
+
+    なので h の v-次数 e の単項式は ~ nb^e * na^(d-e) 項に膨らむ。A が定数なら
+    na = 1 で膨張しない。本体の score はこの指数 d を見ていないので、
+    order="cheap" のときだけこれで並べ替える。log で評価して桁溢れを避ける。
+    """
+    import math
+    j = idx[v]
+    lna, lnb = math.log(max(na, 1)), math.log(max(nb, 1))
+    tot = 0.0
+    for hj, P in enumerate(polys):
+        if hj == gi or P is None:
+            continue
+        monoms = P.monoms()
+        d = max((m[j] for m in monoms), default=0)
+        for m in monoms:
+            e = m[j]
+            tot += math.exp(min(e * lnb + (d - e) * lna, 60.0))
+    return tot
+
+
+def _reorder_cheap(cands, gens, variables):
+    """_regular_candidates の出力を、膨張の見積もりが小さい順に並べ替える。
+
+    候補集合は変えない (= 値の正しさに影響しない)。順序だけを変える。
+    """
+    idx = {v: i for i, v in enumerate(variables)}
+    polys = []
+    for g in gens:
+        try:
+            polys.append(sp.Poly(g, *variables))
+        except sp.PolynomialError:
+            polys.append(None)
+    out = []
+    for _score, gi, v, A, B in cands:
+        na = 1 if A.is_number else len(sp.Add.make_args(A))
+        nb = 1 if B.is_number else len(sp.Add.make_args(B))
+        out.append((_estimate_blowup(polys, gi, v, idx, na, nb), gi, v, A, B))
+    out.sort(key=lambda t: t[0])
+    return out
 
 def _pseudo_substitute(h, v, A, B, variables):
     """v = -B/A を h に代入し、分母を払った多項式 (擬剰余) を返す。
@@ -398,7 +456,7 @@ def _pseudo_substitute(h, v, A, B, variables):
     return num
 
 
-def _eliminate_regular(gens, variables, verbose=False):
+def _eliminate_regular(gens, variables, verbose=False, *, pivot="orig"):
     """原点で微分が非零な生成元を使って正則方向を消去する。
 
     g = A*v + B で A(0) != 0 なら、局所環で A は単元なので v を消去でき、
@@ -414,7 +472,8 @@ def _eliminate_regular(gens, variables, verbose=False):
 
     while gens and variables:
         used = None
-        for _score, gi, v, A, B in _regular_candidates(gens, variables):
+        for _score, gi, v, A, B in _regular_candidates(
+                gens, variables, order=pivot):
             new_gens = []
             ok = True
             for hj, h in enumerate(gens):
@@ -471,30 +530,12 @@ def _quadratic_initial_forms(gens, variables):
 def _adapted_basis(gens, variables):
     """2 次部分の共通核 L を最初の座標軸に乗せる正則行列を返す。
 
-    `L = ∩_j ker M_j` (M_j は 2 次部分の対称行列) の上では全ての 2 次部分が
-    恒等的に消えるので、`dim L > 0` は K の最低次斉次部分が退化している
-    ことの厳密な証明になる。`L` は座標に依らない内在的部分空間なので、
-    これは点ごとに well-defined な正規座標を与える。
+    実体は依存を持たない葉 `rlct/core/adapted_basis.py` にある。
+    closers 層 (`newton_fan`) も同じ計算を使うので、そちらが models 層を
+    import しないように切り出した (`bench/guards.py` の層の向きの検査)。
     """
-    V = list(variables)
-    inits = _quadratic_initial_forms(gens, V)
-    if not inits:
-        return None, 0
-    n = len(V)
-    Ms = [sp.Matrix(n, n, lambda i, j:
-                    sp.Rational(1, 2) * sp.diff(q, V[i], V[j])) for q in inits]
-    L = sp.Matrix.vstack(*Ms).nullspace()
-    if not L:
-        return None, 0
-    full = sp.Matrix.hstack(sp.Matrix.hstack(*L), sp.eye(n))
-    cur = sp.Matrix(n, 0, [])
-    for j in range(full.cols):
-        trial = sp.Matrix.hstack(cur, full.col(j))
-        if trial.rank() > cur.rank():
-            cur = trial
-        if cur.rank() == n:
-            break
-    return cur, len(L)
+    from rlct.core.adapted_basis import adapted_basis as _ab
+    return _ab(gens, variables)
 
 
 def _resolve_in_adapted_coords(core_gens, core_vars, kwargs, *, notes=None):
@@ -592,6 +633,20 @@ def local_rlct_from_ideal(
     verbose: bool = False,
     dln_oracle: bool = True,
     dln_hint: Optional[Tuple[Sequence[int], int]] = None,
+    pivot: str = "orig",
+    #: Łojasiewicz 由来の下界と証明書を付けるか。SOS を解くので安くはないが、
+    #: **予算切れでも下界側に何かを残せる唯一の道**なので既定で有効。
+    lojasiewicz: bool = True,
+    #: z3 (実閉体の決定手続き) で「残差の零点はこれで全部」を証明しにいくか。
+    #: 変数の数に対して最悪二重指数なので既定は無効。`unknown` でも下界は
+    #: 上がらないだけなので健全。
+    lojasiewicz_discharge: bool = False,
+    lojasiewicz_timeout_ms: int = 20000,
+    # Singular の bfct の**打ち切り**。費用は (変数, 項数, 次数) のどれでも
+    # 予測できない (claude/gate-calibration-and-est.md §0) ので、門は予測では
+    # なく打ち切りである。実コアの単一生成元 (10 項・次数 4) は 20〜38 秒
+    # かかるので、下界が欲しければ 60 程度まで上げる。
+    singular_timeout: int = 10,
     **resolve_kwargs,
 ) -> LocalRLCT:
     """fiber ideal <generators> の原点における局所 RLCT。
@@ -611,7 +666,6 @@ def local_rlct_from_ideal(
     variables = list(variables)
     n0 = len(variables)
     notes: List[str] = []
-
     # --- 深層線形網の閉形式オラクル -----------------------------------
     # 構造を壊す簡約の前、生成元がそのままの段階で試す。
     if dln_oracle or dln_hint is not None:
@@ -635,7 +689,11 @@ def local_rlct_from_ideal(
                              n_vars_initial=n0, core_vars=list(variables),
                              core_gens=[sp.expand(g) for g in generators],
                              lam_core=sp.nsimplify(_lam), m_core=int(_th),
-                             core_route="dln", notes=notes)
+                             core_route="dln",
+                             est=_build_estimate(sp.Integer(0), 0,
+                                                 sp.nsimplify(_lam), "dln",
+                                                 notes=notes),
+                             notes=notes)
 
     gens = []
     for g in generators:
@@ -651,7 +709,10 @@ def local_rlct_from_ideal(
         notes.append("すべての残差が恒等的に 0: セル全体が真のパラメータ集合。"
                      "K == 0 なので自由エネルギーに log n 項は出ない (lambda = 0)。")
         return LocalRLCT(rlct=sp.Integer(0), multiplicity=0, n_vars_initial=n0,
-                         free_vars=variables, notes=notes)
+                         free_vars=variables,
+                         est=_build_estimate(sp.Integer(0), 0, sp.Integer(0),
+                                             "empty", notes=notes),
+                         notes=notes)
 
     gens = _linear_reduce(gens, variables)
 
@@ -679,12 +740,15 @@ def local_rlct_from_ideal(
     if not gens:
         notes.append("ゲージ固定後に残差が消えました: スライス上で K == 0。")
         return LocalRLCT(rlct=sp.Integer(0), multiplicity=0, n_vars_initial=n0,
-                         free_vars=free_vars, gauge_fixed=gauge_vars, notes=notes)
+                         free_vars=free_vars, gauge_fixed=gauge_vars,
+                         est=_build_estimate(sp.Integer(0), 0, sp.Integer(0),
+                                             "empty", notes=notes),
+                         notes=notes)
 
     # --- 正則方向の消去 ----------------------------------------------
     with _timed("eliminate_regular"):
         core_gens, core_vars, regular = _eliminate_regular(
-            gens, variables, verbose=verbose)
+            gens, variables, verbose=verbose, pivot=pivot)
         core_gens = _linear_reduce(core_gens, core_vars)
     lam_reg = sp.Rational(len(regular), 2)
 
@@ -744,6 +808,33 @@ def local_rlct_from_ideal(
                     lb = sq.lo
             except Exception:
                 lb = None
+        # --- Newton / τ 証明書 (面の列挙なしの非退化判定) ---------------
+        # 旧 `rlct_via_newton` は凸包を作るので 12 変数で QhullError になる
+        # (27k 点 -> 257,566 面)。`newton_cert` は LP 1 回 + SOS 1 回で済み、
+        # 実コアで **0.4 秒** (旧経路は 242 秒で unknown)。
+        #   status='exact'       -> λ_core = τ が**等号**で確定 (解消が不要)
+        #   'degenerate'/'unknown' -> τ は**健全な上界**として残る (反例つき)
+        tau_hi = None
+        try:
+            from rlct.closers.newton_cert import newton_exact
+            with _timed("newton_cert"):
+                cert = newton_exact(core_gens, core_vars)
+            if cert.status == "exact" and cert.lam is not None:
+                if lam_core is None:
+                    lam_core, m_core = sp.Rational(cert.lam), 1
+                    core_route = "newton_cert"
+                    notes.append(
+                        f"Newton/τ 証明書: λ_core = τ = {cert.lam} が**等号**で"
+                        " 確定 (LP 最適重みでの初期形式に単項和の minorant を"
+                        " SOS で与えた)。位数 m は未確定 (下限 1)。")
+            elif cert.tau is not sp.oo:
+                tau_hi = sp.Rational(cert.tau)
+                notes.append(
+                    f"Newton/τ 証明書: τ = {cert.tau} は健全な上界だが"
+                    f" {cert.status} ({cert.reason[:60]})。等号は主張しない。")
+        except Exception as _e:                                # noqa: BLE001
+            notes.append(f"Newton/τ 証明書を諦めました ({type(_e).__name__})。"
+                         "上界が 1 つ減るだけで健全性は変わらない。")
         # --- lc_filter: コアイデアルの健全な上下界 ---------------------
         # 上界 U1 (ヤコビアンの階数 + 商イデアルの (S) 判定) と下界 L2
         # (b 関数から lct_C、lambda_R >= lct_C) の挟み込み。一致すれば
@@ -752,7 +843,11 @@ def local_rlct_from_ideal(
         lcb = None
         try:
             from rlct.closers.lc_filter import lc_bounds
-            lcb = lc_bounds(core_gens, core_vars)
+            # τ を上界のヒントとして渡す。U1 は斉次イデアルでしか上界を
+            # 出さないので、非斉次では hi = None となり **下界 L2/L3 が
+            # 一度も呼ばれない**という穴があった。τ は無条件に健全な上界。
+            lcb = lc_bounds(core_gens, core_vars, hi_hint=tau_hi,
+                            singular_timeout=singular_timeout)
         except ImportError:
             lcb = None                 # lc_filter.py が無い環境では飛ばす
         except Exception as e:         # noqa: BLE001
@@ -771,7 +866,22 @@ def local_rlct_from_ideal(
             kwargs.update(resolve_kwargs)
             try:
                 with _timed("resolve"):
-                    resolution = resolve_singularities(K, core_vars, **kwargs)
+                    # 中心の式は `phi` による引き戻しで厳密に取れるので、
+                    # もとの生成元を部分多様体中心の機構に渡す。解消器は
+                    # K = Σg² という単一の多項式しか受け取らないため、
+                    # 生成元はここで登録する (実測: f_rest は 80 項・次数 8 で
+                    # 平方和に剥がせないが、g_j∘φ は 4 本・各 6 項で済む)。
+                    try:
+                        import rlct.core.subvariety_center as _svc
+                        _sv_old = _svc.set_generators(core_gens, core_vars)
+                    except Exception:                          # noqa: BLE001
+                        _svc, _sv_old = None, None
+                    try:
+                        resolution = resolve_singularities(K, core_vars,
+                                                           **kwargs)
+                    finally:
+                        if _svc is not None:
+                            _svc.restore_generators(_sv_old)
                 # 解消器自身の警告を呼び出し側に伝える (2026-12-02 に追加)。
                 # これまで `Resolution.warnings` は捨てられていたので、
                 # 「recenter=False なので lambda を過大評価している可能性がある」
@@ -780,6 +890,29 @@ def local_rlct_from_ideal(
                 # **解消器が自分で出していた警告が一切見えなかった。**
                 for _w in (getattr(resolution, "warnings", None) or []):
                     notes.append(f"解消器の警告: {_w}")
+                # **完走しても証明書を作る。** 警告 (prune / recenter) は値が
+                # 依存している仮定なので、自由文の note ではなく構造化して
+                # 残す。「近似が出力に反映されているか」を機械的に確かめる
+                # ための唯一の道。
+                try:
+                    from rlct.core.partial import from_resolution as _fr
+                    partial = _fr(resolution,
+                                  max_depth=kwargs.get("max_depth"),
+                                  limits={k: kwargs.get(k) for k in
+                                          ("max_charts", "max_depth",
+                                           "max_vars", "prune")
+                                          if kwargs.get(k) is not None})
+                    if lojasiewicz:
+                        from rlct.core import lojasiewicz as _lj
+                        _lj.attach(partial,
+                                   list(getattr(resolution, "nodes",
+                                                {}).values()),
+                                   points_of=_lj.default_points_of,
+                                   discharge=lojasiewicz_discharge,
+                                   discharge_timeout_ms=
+                                   lojasiewicz_timeout_ms)
+                except Exception:                              # noqa: BLE001
+                    pass
                 _unver = [c.name for c in getattr(resolution, "charts", [])
                           if "unverified" in str(getattr(c, "status", ""))]
                 if _unver:
@@ -801,7 +934,7 @@ def local_rlct_from_ideal(
                     lam_core, m_core = (resolution.rlct,
                                         resolution.multiplicity)
                 core_route = "resolve"
-            except ResolutionFailure:
+            except ResolutionFailure as _rf:
                 # 解消が失敗したときだけ挟み込みに大きな予算を与える
                 # (pay-when-needed)。だめなら例外はそのまま伝える。
                 ok = False
@@ -822,9 +955,66 @@ def local_rlct_from_ideal(
                     except Exception:
                         ok = False
                 if not ok:
-                    raise
+                    # **例外を再送出せず、部分解消の括弧として返す。**
+                    # 予算切れを「計算できなかった」として伝えると、そこまでに
+                    # 得られていた上界と、どの仮定の下での値かが失われる。
+                    # これが試行錯誤の根本原因だった (deepseek/limitation.md
+                    # の uncertain / budget_log と同じ問題意識)。
+                    from rlct.core.partial import from_failure, Assumption
+                    _pr = from_failure(
+                        _rf, max_depth=kwargs.get("max_depth"),
+                        limits={k: kwargs.get(k) for k in
+                                ("max_charts", "max_depth", "max_vars",
+                                 "singular_timeout", "prune")
+                                if kwargs.get(k) is not None},
+                        assumptions=[
+                            Assumption("解消が予算内で完了した", False,
+                                       "未解消のチャートが残っている"),
+                        ])
+                    if lojasiewicz:
+                        try:
+                            from rlct.core import lojasiewicz as _lj
+                            _lj.attach(_pr,
+                                       list((getattr(_rf, "nodes", None)
+                                             or {}).values()),
+                                       points_of=_lj.default_points_of,
+                                       discharge=lojasiewicz_discharge,
+                                       discharge_timeout_ms=
+                                       lojasiewicz_timeout_ms)
+                        except Exception:                      # noqa: BLE001
+                            pass
+                    partial = _pr
+                    if _pr.upper is not None:
+                        lam_core, m_core = _pr.upper, 1
+                        core_route = "partial(予算切れ)"
+                        notes.append(
+                            "解消は予算内で終わりませんでしたが、部分解消から"
+                            f"**健全な上界 lambda_core <= {_pr.upper}** が"
+                            "得られています。"
+                            + (f"無条件の下界 {_pr.lower}。"
+                               if _pr.lower is not None else
+                               "無条件の下界はありません。")
+                            + f"(葉 {_pr.n_charts} 個、解消済み "
+                              f"{_pr.n_resolved}、未解消 {_pr.n_open})")
+                    else:
+                        lam_core, m_core = sp.oo, 1
+                        core_route = "partial(上界なし)"
+                        notes.append(
+                            "解消は予算内で終わらず、上界も得られていません "
+                            "(解消済みチャートが 0 個)。"
+                            + _pr.reason[:80])
         if lam_core is sp.oo:
             lam_core, m_core = sp.Integer(0), 1
+        # --- 解消の値が τ (健全な上界) を超えていないか ----------------
+        # τ は座標に依存するが**無条件に上界**なので、超えたら解消側の誤り。
+        if (tau_hi is not None and core_route != "newton_cert"
+                and lam_core > tau_hi):
+            notes.append(
+                f"** 解消の値 {lam_core} が Newton/τ の健全な上界 {tau_hi} を"
+                " 超えています。解消側の誤りです。値は τ で置き換えました"
+                " (上界、厳密値ではない)。位数 m は 1 (下限)。 **")
+            lam_core, m_core = tau_hi, 1
+            core_route += "+tau上界で訂正"
         # --- 解消の値が lc_filter の健全な上界を超えていないか ---------
         # 超えていたら解消側の誤り (certify では refuted になるはず)。
         # 値は健全な上界で置き換え、厳密値ではないことを note に残す。
@@ -840,6 +1030,9 @@ def local_rlct_from_ideal(
 
     lam = lam_reg + lam_core
     m = m_core if core_gens else 1
+    est = _build_estimate(lam_reg, len(regular), lam_core, core_route,
+                          lcb=locals().get("lcb"), lb=locals().get("lb"),
+                          tau_hi=locals().get("tau_hi"), notes=notes)
 
     return LocalRLCT(
         rlct=sp.nsimplify(lam),
@@ -855,8 +1048,87 @@ def local_rlct_from_ideal(
         lam_core=lam_core,
         m_core=m_core,
         resolution=resolution,
+        partial=locals().get("partial"),
+        est=est,
         notes=notes,
     )
+
+
+# ----------------------------------------------------------------------
+# 種別つきの判定 — 上界・下界・厳密値を**別のものとして**扱う
+# ----------------------------------------------------------------------
+
+#: どの経路が λ_core の**等号**を与えるか。ここに無い経路は上界に留まる。
+#: 6 回目の誤りは「三経路の上界が一致したから真値」と読んだことだった。
+#: 上界が何個一致しても下界にはならないので、等号は根拠を一つずつ書く。
+_EXACT_ROUTES = {
+    "empty":     "コアが空 + 正則消去が尽きた -> lambda = codim/2 (IFT の等号)",
+    "dln":       "DLN の閉じた公式 (Aoyagi-Watanabe)",
+    "newton":    "コアがニュートン非退化 -> Varchenko の定理",
+    "squeeze":   "部分生成元の下界と newton の上界が一致 (Aoyagi Lemma 1(1))",
+    "squeeze(解消失敗後)": "挟み込みで lo = hi",
+    "lc_filter": "lc_filter の U1 と L2 が一致",
+    "newton_cert": "Newton/τ 証明書 (初期形式の単項和 minorant を SOS で保証)",
+}
+
+
+def _build_estimate(lam_reg, n_regular, lam_core, core_route, *,
+                    lcb=None, lb=None, tau_hi=None, notes=None):
+    r"""`lambda = lambda_reg + lambda_core` を**種別つき**で組み立てる。
+
+    - `lambda_reg = #regular/2` は IFT 消去の**等号**(各段が厳密に 1/2)。
+    - `lambda_core` の種別は経路で決まる。`_EXACT_ROUTES` にある経路だけが
+      等号で、それ以外(特に `resolve`)は**上界に留まる**。
+    - 下界は `lc_filter` の L1/L2 と部分生成元の `lb` から取り、最良のものを
+      `Est.max_lower` で選ぶ。無ければ自明な 0。
+
+    `upper + exact = upper` なので、コアが上界なら λ 全体も上界になる。
+    これが型で担保されているのが要点である。
+    """
+    from rlct.core.estimate import Est, EstimateError, Interval
+
+    notes = notes if notes is not None else []
+    e_reg = Est.exact(lam_reg, f"IFT 消去 {n_regular} 本 x 1/2 (各段が等号)")
+
+    route_key = core_route.split("+")[0]
+    why = _EXACT_ROUTES.get(route_key)
+    corrected = "+lc_filter上界で訂正" in core_route
+    if why is not None and not corrected:
+        e_core_hi = Est.exact(lam_core, f"lambda_core: {why}")
+    else:
+        w = f"lambda_core: 経路 {core_route!r} は上界しか与えない"
+        if corrected:
+            w += " (lc_filter の健全な上界で訂正済み)"
+        e_core_hi = Est.upper(lam_core, w)
+        # **上界どうしの最小は上界**。τ も lc_filter の U1 も健全な上界なので
+        # 最小を取るのは健全。種別が upper のまま保たれるのが要点
+        # (6 回目の誤りは「上界が一致したから真値」と読んだことだった)。
+        uppers = [e_core_hi]
+        if tau_hi is not None:
+            uppers.append(Est.upper(tau_hi, "lambda_core <= tau (Newton/LP)"))
+        if lcb is not None and getattr(lcb, "hi", None) is not None:
+            uppers.append(Est.upper(lcb.hi, "lambda_core <= U1 (lc_filter)"))
+        e_core_hi = Est.min_upper(*uppers)
+
+    lowers = []
+    if why is not None and not corrected:
+        lowers.append(Est.lower(lam_core, f"lambda_core: {why}"))
+    if lcb is not None and getattr(lcb, "lo", None) is not None:
+        src = "; ".join(k for k in getattr(lcb, "sources", {})
+                        if k.startswith("L")) or "lc_filter"
+        lowers.append(Est.lower(lcb.lo, f"lambda_core >= {lcb.lo} ({src})"))
+    if lb is not None:
+        lowers.append(Est.lower(lb, f"lambda_core >= {lb} (部分生成元の単調性)"))
+    if not lowers:
+        lowers.append(Est.lower(0, "自明 (lambda >= 0)"))
+    e_core_lo = Est.max_lower(*lowers)
+
+    try:
+        return Interval(low=e_reg + e_core_lo, high=e_reg + e_core_hi)
+    except EstimateError as exc:
+        # 下界が上界を超えた = **実装のバグの徴候**。値は壊さず、声を上げる。
+        notes.append(f"** 種別つきの判定を作れませんでした: {exc} **")
+        return None
 
 
 # ----------------------------------------------------------------------

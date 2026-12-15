@@ -220,10 +220,46 @@ class LCBounds:
         return self.lo if self.hi is not None and self.lo == self.hi else None
 
 
+#: Singular の bfct を**試した結果**を覚えておく。門は予測ではなく打ち切り
+#: なので、同じ形に二度払わないためのキャッシュが門の実体である。
+#: キー: (変数の数, 項数, 全次数, timeout) -> 時間切れだったか。
+_BFCT_TIMEDOUT: Dict[tuple, bool] = {}
+
+
+def _bfct_shape(f, X) -> tuple:
+    try:
+        P = sp.Poly(sp.expand(f), *X)
+        return (len(X), len(P.monoms()), int(P.total_degree()))
+    except Exception:                                          # noqa: BLE001
+        return (len(X), -1, -1)
+
+
 def lc_bounds(gens, X, *, witnesses: Sequence[Dict] = (), search: bool = True,
-              singular: bool = True, lct_max_vars: int = 3,
-              singular_timeout: int = 10, seed: int = 0) -> LCBounds:
-    """f = Σ g² の原点での λ に対する健全な [lo, hi] (hi は None もありうる)。"""
+              singular: bool = True, lct_max_vars: int = 24,
+              singular_timeout: int = 10, seed: int = 0,
+              hi_hint: Optional[sp.Rational] = None) -> LCBounds:
+    r"""f = Σ g² の原点での λ に対する健全な [lo, hi] (hi は None もありうる)。
+
+    `hi_hint`
+        呼び出し側が**別の健全な上界**を持っているとき渡す (τ、解消の値)。
+        下界の経路 L2/L3 は「上界に届いていないときだけ呼ぶ」方針なので、
+        上界が U1 から出ない場合 (= **イデアルが斉次でない場合**) に
+        下界が一切計算されないという穴があった。`hi_hint` がその穴を埋める。
+        値は判定には使わず、L2/L3 を呼ぶかどうかの判断にだけ使う。
+
+    `lct_max_vars`
+        **変数の数での門は効かない**ことが測定で確定している
+        (`claude/newton-fan-and-singular.md`)。構造つきの例で
+
+            (Σx_i²)²  n=16, 136 項, 次数 4  ->  1.13 秒
+            (Σx_i³)²  n= 6,  21 項, 次数 6  ->  時間切れ
+            (Πx_i)²   n= 9,   1 項, 次数 18 ->  時間切れ
+
+        となり、変数の数・項数・次数・項数×次数の**どれも**速い例と遅い例を
+        分離しない。したがってこの引数は暴走を防ぐ緩い安全弁に過ぎず、
+        実質的な門は `singular_timeout` による**打ち切り**と
+        `_BFCT_TIMEDOUT` キャッシュである。
+    """
     X = list(X)
     gens = [sp.expand(g) for g in gens if sp.expand(g) != 0]
     n = len(X)
@@ -283,23 +319,112 @@ def lc_bounds(gens, X, *, witnesses: Sequence[Dict] = (), search: bool = True,
     # --- L2 / L3 (Singular) -------------------------------------------
     # pay-when-needed: b 関数は高い (一般結合の積で 60s のタイムアウトに達する例
     # がある)。上界が出ていて、下界がそれに届いていないときだけ呼ぶ。
-    want_l2 = hi is not None and lo < hi
-    if singular and want_l2 and singular_available() and n <= lct_max_vars:
-        k = int(2 * hi) + 1 if hi is not None else n
-        try:
-            l2 = lct_ideal_lower(gens, X, k, seed=seed, timeout=singular_timeout)
-        except Exception:
-            l2 = None
-        if l2 is not None and l2 / 2 > lo:
-            lo = l2 / 2
-            src["L2 lct_C(I)/2"] = f"λ ≥ {lo} (Singular bfct, k = {k})"
-        f = sp.expand(sum(g ** 2 for g in gens))
+    # 上界は U1 か、呼び出し側からの hi_hint のどちらでもよい。
+    # **hi が None だと下界が一切計算されない**という穴がここにあった
+    # (U1 は斉次イデアルでしか出ないので、非斉次では必ず None になる)。
+    hi_for_gate = hi if hi is not None else hi_hint
+    want_l2 = hi_for_gate is not None and lo < hi_for_gate
+    f = sp.expand(sum(g ** 2 for g in gens))
+    shape = _bfct_shape(f, X) + (singular_timeout,)
+    cached_out = _BFCT_TIMEDOUT.get(shape)
+
+    # --- L6: 錐ごとの SOS 証明書 (Singular を使わない下界) --------------
+    # 単項式和の minorant を**錐ごとに**当てる。Singular に依存しないので
+    # b 関数が切れる規模でも効く。細分は非退化な例の下界を弱め、退化した
+    # 例だけを救うので、深さ 0/1/2 を試して最良を取る (各深さが独立に健全)。
+    try:
+        from rlct.closers.newton_fan import cone_sos_lower_best
+        fl = cone_sos_lower_best(gens, X, depths=(0, 1))
+        if fl.lower is not None and fl.lower > lo:
+            lo = sp.Rational(fl.lower)
+            src["L6 錐ごとの SOS"] = (
+                f"λ ≥ {lo} ({fl.n_cones} 錐すべてで in_w(K) ≥ c·Q_σ を"
+                "有理係数 SOS で検証。λ(Q_σ) は単項式和なので厳密)")
+        elif fl.lower is None:
+            notes.append(f"L6: {fl.n_cones} 錐を調べたが"
+                         "覆いが欠けるので下界は出ない")
+    except Exception as _e:                                    # noqa: BLE001
+        notes.append(f"L6 を諦めました ({type(_e).__name__})")
+
+    # --- L5: 生成元を**単体で**当てる (単調性 x L2 の合成) --------------
+    # **実コアで唯一効く下界の経路。** 健全性は minorant の議論:
+    #
+    #     K = Σ_j g_j²  ≥  g_i²  =: K'
+    #     K' ≤ K ⟹ {K ≤ ε} ⊆ {K' ≤ ε} ⟹ Vol{K≤ε} ≤ Vol{K'≤ε}
+    #            ⟹ ε^λ(K) ≤ ε^λ(K')  ⟹  **λ(K) ≥ λ(K')**
+    #     λ(K') = lct_ℝ(g_i)/2 ≥ lct_ℂ(g_i)/2        (M. Saito 2007)
+    #
+    # これは L4 (部分系の単調性、Aoyagi Lemma 1(1)) を L2 の k=1 と合成した
+    # 形である。L4 が発火しなかったのは部分系の λ を*厳密に*要求していた
+    # ためで、lct_ℂ で代用すれば安く済む。
+    #
+    # 費用の差が決定的だった (実コア、12 変数、X = I):
+    #     生成元 4 本を単体で (各 6 項・次数 4) -> **各 11.5 秒で lct = 1**
+    #     2 本ずつの部分系 (40 項・次数 8)      -> 6 組すべて 90 秒で時間切れ
+    #     lct_ideal_lower の一般の一次結合      -> 90 秒で時間切れ
+    # つまり `lct_ideal_lower` は k=1 でも**一般の**一次結合を作るので密に
+    # なり、下の L2 では λ_core ≥ 1/2 が一度も得られていなかった。
+    if (singular and want_l2 and singular_available() and len(gens) > 1
+            and n <= lct_max_vars):
+        for i, g in enumerate(gens):
+            gs = _bfct_shape(g, X) + (singular_timeout,)
+            if _BFCT_TIMEDOUT.get(gs):
+                continue
+            v = _singular_lct(sp.expand(g), X, singular_timeout)
+            _BFCT_TIMEDOUT[gs] = (v is None)
+            if v is not None and sp.Rational(v) / 2 > lo:
+                lo = sp.Rational(v) / 2
+                src["L5 単体 lct_C(g_i)/2"] = (
+                    f"λ ≥ {lo} (生成元 g_{i} 単体、Singular bfct。"
+                    "K ≥ g_i² の minorant + lct_ℝ ≥ lct_ℂ)")
+            if hi is not None and lo >= hi:
+                break
+
+    if singular and want_l2 and singular_available() and n <= lct_max_vars \
+            and lo < (hi if hi is not None else hi_for_gate) \
+            and not cached_out:
+        # **k は 1 から積み上げる。** 旧実装は k = 2*hi+1 の一点だけを試して
+        # いた。しかし k 個の一次結合の積は次数 k*deg になるので、上界から
+        # 決めた大きい k は必ず時間切れになり、**実際に通る k = 1 が一度も
+        # 試されなかった**。実コア (4 生成元・各 10 項・次数 4) では k=1 が
+        # 20〜38 秒で lct_C = 1 を返し λ_core ≥ 1/2 を与える (このコアで初の
+        # 非自明な下界)。k を上げると次数が上がって切れるので、
+        # **切れた時点で打ち切り、最良を残す**。
+        k_max = max(1, int(2 * hi_for_gate) + 1)
+        for k in range(1, k_max + 1):
+            try:
+                l2 = lct_ideal_lower(gens, X, k, seed=seed,
+                                     timeout=singular_timeout)
+            except Exception:
+                l2 = None
+            if l2 is None:
+                notes.append(f"L2: k = {k} で時間切れ。これ以上 k は上げない"
+                             f" (次数が k 倍になる)")
+                break
+            if l2 / 2 > lo:
+                lo = l2 / 2
+                src["L2 lct_C(I)/2"] = f"λ ≥ {lo} (Singular bfct, k = {k})"
+            if hi is not None and lo >= hi:
+                break
         l3 = _singular_lct(f, X, singular_timeout)
+        _BFCT_TIMEDOUT[shape] = (l3 is None)
         if l3 is not None and l3 > lo:
             lo = l3
             src["L3 lct_C(f)"] = f"λ ≥ {lo}"
+        elif l3 is None:
+            notes.append(
+                f"L3: bfct が {singular_timeout}s で返りませんでした "
+                f"(形 n={shape[0]}, 項数={shape[1]}, 次数={shape[2]})。"
+                "同じ形では以後呼びません")
+    elif want_l2 and cached_out:
+        notes.append(
+            f"L3: 同じ形 (n={shape[0]}, 項数={shape[1]}, 次数={shape[2]}) で"
+            "既に時間切れだったので呼びません")
     elif want_l2 and n > lct_max_vars:
-        notes.append(f"L2: n = {n} > {lct_max_vars} なので b 関数は呼ばない")
+        notes.append(f"L2: n = {n} > {lct_max_vars} (安全弁) なので呼ばない")
+    elif not want_l2 and hi_for_gate is None:
+        notes.append("L2/L3: 健全な上界が無いので呼びません "
+                     "(hi_hint を渡せば下界だけでも計算します)")
 
     if hi is not None and lo > hi:
         notes.append(f"** 矛盾: lo = {lo} > hi = {hi} (どちらかの実装に誤り) **")

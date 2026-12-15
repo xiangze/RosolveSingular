@@ -154,6 +154,31 @@ def lattice_zeros(g: sp.Expr, others: Sequence[sp.Symbol], *,
     return out
 
 
+#: **生成元の供給。** 上の層から注入される(`subvariety_center.install()`)。
+#: チャートの `f_rest` は `(Σ_j (g_j∘φ)²)/(y^k·unit)` なので、中心の判定は
+#: 920 項の `f_rest` とその勾配 12 本ではなく、**4 本の小さな生成元**で
+#: できる。ここから `subvariety_center` を import すると循環になるので注入。
+_GEN_HOOK = None
+
+
+def install_generator_hook(fn):
+    """中心の式を供給する関数を注入する。前の値を返す(復元用)。"""
+    global _GEN_HOOK
+    old = _GEN_HOOK
+    _GEN_HOOK = fn
+    return old
+
+
+def _chart_generators(chart):
+    if _GEN_HOOK is None:
+        return None
+    try:
+        g = _GEN_HOOK(chart)
+    except Exception:                                          # noqa: BLE001
+        return None
+    return g or None
+
+
 def find_offorigin_centers_exact(chart, *, max_support: int = 2,
                                  max_points: int = 6, max_hits: int = 8,
                                  max_terms: int = 60000,
@@ -179,11 +204,36 @@ def find_offorigin_centers_exact(chart, *, max_support: int = 2,
         out.verified_complete = True
         return out
     phi = dict(chart.phi)
+    # **生成元が供給されていればそちらで判定する。**
+    # f_rest = (Σ_j (g_j∘φ)²)/(y^k·unit) なので、単項式が 0 でない所では
+    #     f_rest(p) = 0  <=>  すべての j で (g_j∘φ)(p) = 0
+    # であり、平方和が消えるので **∇f_rest(p) = 0 も自動**に従う。
+    # したがって 920 項の f_rest とその勾配 12 本を扱う代わりに、
+    # 4 本の小さな生成元 (実測 3 本が単項式、1 本が 11 項) で済む。
+    CG = _chart_generators(chart)
     for e in exc:
         others = [v for v in gens if v != e]
         if not others:
             continue
-        g = sp.expand(f.subs({e: sp.Integer(0)}))
+        scan = None
+        rest_eqs: List[sp.Expr] = []
+        use_gens = False
+        if CG:
+            Ge = [sp.expand(sp.sympify(x).subs({e: sp.Integer(0)}))
+                  for x in CG]
+            Ge = [x for x in Ge if x != 0 and x.free_symbols]
+            if Ge:
+                # 項数の少ない生成元で走査し、残りで篩う
+                Ge.sort(key=lambda x: len(sp.Add.make_args(x)))
+                scan, rest_eqs = Ge[0], Ge[1:]
+                use_gens = True
+                out.notes.append(
+                    f"生成元で判定 ({len(Ge)} 本、走査は "
+                    f"{len(sp.Add.make_args(scan))} 項)")
+        if scan is None:
+            scan = sp.expand(f.subs({e: sp.Integer(0)}))
+            rest_eqs = []
+        g = scan
         if g == 0 or not g.free_symbols:
             continue
         for pt in lattice_zeros(g, others, max_support=max_support,
@@ -192,8 +242,20 @@ def find_offorigin_centers_exact(chart, *, max_support: int = 2,
             if all(pt[v] == 0 for v in others):
                 out.rejected["原点"] = out.rejected.get("原点", 0) + 1
                 continue
-            if any(sp.expand(sp.diff(g, v).subs(pt, simultaneous=True)) != 0
-                   for v in others):
+            if use_gens:
+                # **生成元で判定する道では勾配の条件を課さない。**
+                # 中心の条件は「すべての生成元が消える」ことで、
+                # f_rest は平方和なのでそのとき ∇f_rest も自動的に消える。
+                # ここで ∇(走査に使った生成元) = 0 を要求するのは**誤り**で、
+                # 生成元が 1 本のとき (f_rest ∝ g²) 本物の中心を
+                # 取りこぼしていた (実測: 6 個の中心が 0 個になる)。
+                if any(sp.expand(x.subs(pt, simultaneous=True)) != 0
+                       for x in rest_eqs):
+                    out.rejected["他の生成元が消えない"] = \
+                        out.rejected.get("他の生成元が消えない", 0) + 1
+                    continue
+            elif any(sp.expand(sp.diff(g, v).subs(pt, simultaneous=True)) != 0
+                     for v in others):
                 out.rejected["grad g (p) != 0"] = \
                     out.rejected.get("grad g (p) != 0", 0) + 1
                 continue
@@ -362,7 +424,10 @@ def find_offorigin_centers(chart, *, starts: int = 160, max_points: int = 4,
     #   有害: g(p) != 0 (本物の零点だが有理数に丸めると外れる = 無理点の疑い)
     # 無害な理由だけで落ちたなら「有理点に中心は無い」と言えるが、
     # 有害な理由が一つでもあれば検証不能な候補が残っている。
-    HARMLESS = ("原点", "phi(p) != 0 (原点に写らない)", "grad g (p) != 0")
+    # 「他の生成元が消えない」も無害な棄却である: その点は中心の条件を
+    # 満たさないだけで、探索の取りこぼしを示さない (勾配の棄却と同じ扱い)。
+    HARMLESS = ("原点", "phi(p) != 0 (原点に写らない)", "grad g (p) != 0",
+                "他の生成元が消えない")
     harmful = {k: v for k, v in out.rejected.items() if k not in HARMLESS}
     if out.points:
         out.verified_complete = False
@@ -782,6 +847,7 @@ class _FakeChart:
 
     def f_rest(self):
         return self._f
+
 
 
 def _invariant_self_check() -> Tuple[int, int]:

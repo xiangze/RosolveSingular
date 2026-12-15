@@ -367,7 +367,11 @@ def transformer_specs(*, shapes=tuple(TRANSFORMER_SHAPES),
 
 def transformer_case_from_spec(spec) -> Optional[NNCase]:
     """Transformer 1 層の仕様から NNCase を作る (run_case にそのまま渡せる)。"""
+<<<<<<< HEAD:bench/nn_cases.py
     from rlct.models.transformer_rlct import random_layer, transformer_layer_ideal
+=======
+    from transformer_rlct import random_layer, transformer_layer_ideal
+>>>>>>> claude/session:nn_cases.py
 
     T, d, dk, dff, H, deg, order, sd = spec
     rng = random.Random(1000 + sd)
@@ -424,7 +428,11 @@ def _cache_store(loc, rec) -> None:
     あれば一緒に入れる。**証明できたときだけ**呼ぶこと。
     """
     try:
+<<<<<<< HEAD:bench/nn_cases.py
         import rlct.core.rlct_cache as _rc
+=======
+        import rlct_cache as _rc
+>>>>>>> claude/session:nn_cases.py
     except Exception:
         return
     if _rc.current() is None:

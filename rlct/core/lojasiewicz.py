@@ -266,14 +266,36 @@ def discharge_enumeration(ch, *, box_bound=sp.Integer(1),
         return ("unknown", None, f"{type(e).__name__}: {e}"[:80])
 
 
-def default_points_of(ch):
+#: 零点探索を諦める大きさ。`find_offorigin_centers_exact` は格子標本の各点で
+#: 18 変数の記号微分を取るので、実コアでは解消本体より高くつく (実測: flint で
+#: 解消が通った後、ここで 5 分以上)。供給できなければ原点だけを見るので、
+#: **諦めても健全**(下界が弱くなるだけ)。
+POINTS_MAX_VARS = 8
+POINTS_MAX_TERMS = 400
+
+
+def default_points_of(ch, *, max_vars: int = None, max_terms: int = None):
     """既存の厳密な中心探索を零点の供給に使う。
 
     `find_offorigin_centers_exact` は格子標本なので**網羅ではない**。
     見つかった点は必ず零点だが、見落としがありうる。したがってこれを使った
     下界は「列挙が完全」という仮定つきにしかならない。
+
+    変数が `max_vars` を、項数が `max_terms` を超えるチャートでは**諦めて
+    原点だけを返す**。諦めても健全で、下界が弱くなるだけである。
     """
     pts = [None]
+    mv = POINTS_MAX_VARS if max_vars is None else max_vars
+    mt = POINTS_MAX_TERMS if max_terms is None else max_terms
+    V = _chart_vars(ch)
+    if len(V) > mv:
+        return pts                      # 大きすぎる: 原点だけ見る (健全)
+    F = _residual(ch)
+    try:
+        if F is not None and len(sp.Poly(F, *V).monoms()) > mt:
+            return pts
+    except Exception:                                          # noqa: BLE001
+        pass
     try:
         from rlct.core.offorigin_search import find_offorigin_centers_exact
         r = find_offorigin_centers_exact(ch)

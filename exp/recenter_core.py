@@ -58,6 +58,11 @@ def main() -> int:
     ap.add_argument("--discharge", action="store_true",
                     help="z3 で残差の零点の非存在を証明しにいく")
     ap.add_argument("--z3-ms", type=int, default=60000)
+    ap.add_argument("--keep-symbolic", action="store_true",
+                    help="sp.solve の記号解も試す (12 変数では返らない)")
+    ap.add_argument("--starts", type=int, default=160)
+    ap.add_argument("--rec-depth", type=int, default=2,
+                    help="付け替えの系列ごとの上限 (素朴な付け替えは終わらない)")
     ap.add_argument("--log", default="recenter_core.log")
     args = ap.parse_args()
 
@@ -93,6 +98,22 @@ def main() -> int:
         # **既定の門を開ける。** 12 変数では recenter が既定で切られている。
         kw["recenter_max_vars"] = max(40, len(out["variables"]) + 4)
 
+    # **ここが肝心。** recenter を有効にしただけでは
+    # `resolve_singularity._offorigin_centers()` の 11 変数の `sp.solve` に
+    # 落ちて返ってこない (offorigin_search.py の冒頭に書いてある通り、これが
+    # recenter_max_vars=4 の実質的な理由)。数値で探して厳密に検証する
+    # hybrid を**明示的に差し込む**。local_rlct_from_ideal は差し込まない。
+    orig = None
+    if not args.no_recenter:
+        from rlct.core import offorigin_search as OS
+        orig = OS.install(starts=args.starts,
+                          keep_symbolic=args.keep_symbolic,
+                          max_recenter_depth=args.rec_depth,
+                          verbose=False)
+        P(f"offorigin_search.install(starts={args.starts}, "
+          f"keep_symbolic={args.keep_symbolic}, "
+          f"max_recenter_depth={args.rec_depth}) を差し込みました")
+
     t0 = time.time()
     try:
         L = NN.local_rlct_from_ideal(out["generators"], out["variables"],
@@ -122,6 +143,23 @@ def main() -> int:
               f"無条件の下界 {pr.lower} が有効です。**")
     else:
         P("  (部分解消の記録なし)")
+    if orig is not None:
+        from rlct.core import offorigin_search as OS
+        st = getattr(OS._offorigin_centers_hybrid_stats, "__call__", None) \
+            if False else None
+        hy = getattr(__import__("rlct.core.resolve_singularity",
+                                fromlist=["x"]), "_offorigin_centers", None)
+        stats = getattr(hy, "stats", None)
+        if stats:
+            P(f"  中心探索: 呼出 {stats['calls']}、記号 {stats['symbolic']}、"
+              f"数値 {stats['numeric']}、発見 {stats['found']}、"
+              f"打ち切り {stats['capped']}")
+            P(f"  完備 (原点以外に中心なし): {stats['all_complete']}"
+              + (f" / 不完備なチャート {len(stats['incomplete_charts'])} 個"
+                 if stats['incomplete_charts'] else ""))
+            if stats["invariant_violations"]:
+                P(f"  ** 不変量の違反 {len(stats['invariant_violations'])} 件")
+        OS.restore(orig)
     P(f"ログ: {os.path.abspath(args.log)}")
     return 0
 

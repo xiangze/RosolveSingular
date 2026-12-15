@@ -1,3 +1,6 @@
 __pycache__/
 *.pyc
 tmp/*
+# apply_fixes.py が書き換え前に残す控え
+*.bak-20261202
+cap_soundness.json

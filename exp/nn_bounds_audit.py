@@ -101,6 +101,11 @@ def audit_one(c, *, max_depth: int, max_charts: int):
         L = local_rlct_from_ideal(c.generators, c.variables,
                                   symmetry_vectors=c.symmetries,
                                   max_depth=max_depth, max_charts=max_charts)
+    except MemoryError:
+        # メモリ律速を時間律速と混ぜない。原因が別で、打つ手も別になる。
+        rec.update(status="oom", note="MemoryError (RLIMIT_AS 到達)",
+                   time=round(time.time() - t0, 1))
+        return rec
     except Exception as e:                                     # noqa: BLE001
         rec.update(status="error", note=f"{type(e).__name__}: {e}"[:70],
                    time=round(time.time() - t0, 1))
@@ -236,6 +241,11 @@ def main() -> int:
     print(f"  証明書あり      : {sum(1 for r in ok if r['cert'] == 'yes')}")
     bad = [r for r in recs if r["status"].startswith("**")]
     print(f"  **不健全**       : {len(bad)}")
+    n_to = sum(1 for r in recs if r["status"] == "timeout")
+    n_oom = sum(1 for r in recs if r["status"] == "oom")
+    if n_to or n_oom:
+        print(f"  時間律速 {n_to} 件 / **メモリ律速 {n_oom} 件** "
+              "(原因が別なので分けて数える)")
     miss_up = [r for r in ok if not r["upper"]]
     miss_cert = [r for r in ok if r["cert"] != "yes"]
     no_exact = [r for r in ok if not r["exact"]]

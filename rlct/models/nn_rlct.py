@@ -254,11 +254,16 @@ def _linear_reduce(gens: Sequence[sp.Expr], vars_=None) -> List[sp.Expr]:
              for m, v in r.items() if v}
         if not d:
             continue
-        # 実測では Poly.from_dict().as_expr() より手で積み上げるほうが
-        # 速かった (expr_from_dict がプロファイル上で最も重い)。
-        e = sp.Integer(0)
-        for m, v in d.items():
-            e += v * sp.prod([x ** k for x, k in zip(vars_, m) if k])
+        # **Poly.from_dict は使わない。** sympy の Poly は密な DMP なので、
+        # 変数 n に対して n 段の入れ子リストを作る。36 変数の transformer
+        # ベンチでは、密版を使っている枝でここが事実上返らなくなっていた
+        # (py-spy: `_rec_list_terms` が 36 段、2026-12-16)。単項式から直に
+        # 組めば疎のまま済む。
+        #
+        # `Add(*[...])` で一度に作るのは、`e += ...` の繰り返しが sympy では
+        # 項数の二乗になるため (毎回新しい Add を組み直す)。
+        e = sp.Add(*[v * sp.Mul(*[x ** k for x, k in zip(vars_, m) if k])
+                     for m, v in d.items()])
         out.append(e)
     return out
 

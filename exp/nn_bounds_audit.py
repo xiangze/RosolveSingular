@@ -27,11 +27,26 @@ from bench import nn_cases as NC                                # noqa: E402
 from rlct.models.nn_rlct import local_rlct_from_ideal            # noqa: E402
 
 
-def _audit_worker(c, max_depth, max_charts, q):
-    q.put(audit_one(c, max_depth=max_depth, max_charts=max_charts))
+def _audit_worker(c, max_depth, max_charts, q, mem_mb):
+    # **メモリにも予算を課す。** 時間と同じく際限が無い資源で、実測では
+    # transformer の `zero_ffn` T2 が 8GB を使い切ってセッションごと
+    # OOM kill された (2026-12-16)。子の中で MemoryError にしておけば
+    # 親は生き残り、「メモリ超過」として記録できる。
+    if mem_mb:
+        try:
+            import resource
+            lim = int(mem_mb) * 1024 * 1024
+            resource.setrlimit(resource.RLIMIT_AS, (lim, lim))
+        except Exception:                                      # noqa: BLE001
+            pass
+    try:
+        q.put(audit_one(c, max_depth=max_depth, max_charts=max_charts))
+    except MemoryError:
+        q.put({"status": "oom", "note": f"{mem_mb}MB を超過"})
 
 
-def audit_one_timed(c, *, max_depth: int, max_charts: int, timeout: int):
+def audit_one_timed(c, *, max_depth: int, max_charts: int, timeout: int,
+                    mem_mb: int = 0):
     """**項目ごとに別プロセスで時間を切る。**
 
     `signal.alarm` は長い sympy / SDP を割り込めない (本件で何度も確認)。
@@ -45,7 +60,7 @@ def audit_one_timed(c, *, max_depth: int, max_charts: int, timeout: int):
     ctx = mp.get_context("fork")
     q = ctx.Queue()
     pr = ctx.Process(target=_audit_worker,
-                     args=(c, max_depth, max_charts, q))
+                     args=(c, max_depth, max_charts, q, mem_mb))
     t0 = time.time()
     pr.start()
     pr.join(timeout)
@@ -59,10 +74,19 @@ def audit_one_timed(c, *, max_depth: int, max_charts: int, timeout: int):
                 "status": "timeout", "note": f"{timeout}s で返らず",
                 "time": round(time.time() - t0, 1)}
     try:
-        return q.get_nowait()
+        r = q.get_nowait()
+        if r.get("status") == "oom":
+            r.setdefault("name", c.name)
+            r.setdefault("n_params", len(c.variables))
+            r["time"] = round(time.time() - t0, 1)
+        return r
     except Exception:                                          # noqa: BLE001
-        return {"name": c.name, "status": "error",
-                "note": "子プロセスが結果を返さなかった",
+        # SIGKILL (-9) はカーネルの OOM killer。子だけが死ぬ。
+        ec = pr.exitcode
+        st = "oom" if ec in (-9, 137) else "error"
+        return {"name": c.name, "status": st,
+                "note": ("メモリ不足で kill された" if st == "oom"
+                         else f"子プロセスが結果を返さなかった (exit {ec})"),
                 "n_params": len(c.variables),
                 "time": round(time.time() - t0, 1)}
 
@@ -117,6 +141,8 @@ def main() -> int:
     ap.add_argument("--max-depth", type=int, default=8)
     ap.add_argument("--max-charts", type=int, default=400)
     ap.add_argument("--limit", type=int, default=0, help="先頭 N 件だけ")
+    ap.add_argument("--mem-mb", type=int, default=2500,
+                    help="項目ごとのメモリ上限 MB (0 で無制限)")
     ap.add_argument("--timeout", type=int, default=120,
                     help="項目ごとの制限秒 (別プロセスで切る。0 で無制限)")
     ap.add_argument("--stride", type=int, default=1,
@@ -128,44 +154,66 @@ def main() -> int:
     ap.add_argument("--csv", default="")
     args = ap.parse_args()
 
-    # **構築が重い。** `grid()` の時間はほぼ `mlp_case` の `sp.expand` で、
-    # lambda の計算ではない (実測: max_params=40 で 25 分以上)。--limit は
-    # 構築**前**に効かせる。
-    if args.lazy:
+    # **構築も 1 件ずつ。** `grid()` も transformer も、全件を作ってから
+    # 表示に入る作りだと構築中は何も見えない (実測: grid(max_params=40) が
+    # 35 分、transformer_specs の構築が 25 分、いずれも 1 行も出ない)。
+    # 仕様だけ先に並べ、1 件作っては 1 件監査する。
+    if args.transformer:
+        specs = list(NC.transformer_specs())
+        mk = NC.transformer_case_from_spec
+    elif args.lazy:
         specs = list(NC.relu_specs(max_params=args.max_params))
-        if args.transformer:
-            specs = list(NC.transformer_specs())
+        mk = NC.case_from_spec
+    else:
+        specs = None
+        mk = None
+    if specs is not None:
         if args.stride > 1:
-            specs = specs[::args.stride]      # 空間全体から等間隔に標本
+            specs = specs[::args.stride]
         if args.limit:
             specs = specs[:args.limit]
-        mk = (NC.transformer_case_from_spec if args.transformer
-              else NC.case_from_spec)
-        cases = []
-        for sp_ in specs:
-            try:
-                c = mk(sp_)
-            except Exception:                                  # noqa: BLE001
-                c = None
-            if c is not None:
-                cases.append(c)
+        cases = None
+        n_items = len(specs)
     else:
         cases = NC.grid(max_params=args.max_params)
         if args.limit:
             cases = cases[:args.limit]
-    print(f"= NN ベンチ {len(cases)} 件 (max_params={args.max_params}) =",
-          flush=True)
-    print(f"{'名前':34s} {'par':>4s} {'上界':>8s} {'下界':>8s} {'厳密':>8s} "
+        specs = None
+        n_items = len(cases)
+
+    print(f"= {'transformer' if args.transformer else 'NN'} ベンチ "
+          f"{n_items} 件 =", flush=True)
+    print(f"{'名前':46s} {'par':>4s} {'上界':>8s} {'下界':>8s} {'厳密':>8s} "
           f"{'証明書':>5s} {'葉/未':>8s} {'経路':<16s} {'秒':>6s}", flush=True)
 
+    def iter_cases():
+        if cases is not None:
+            for c in cases:
+                yield c
+            return
+        for sp_ in specs:
+            t0 = time.time()
+            try:
+                c = mk(sp_)
+            except Exception as e:                             # noqa: BLE001
+                print(f"{str(sp_)[:34]:34s} 構築で例外 "
+                      f"{type(e).__name__}: {str(e)[:40]} "
+                      f"[{time.time()-t0:.1f}s]", flush=True)
+                continue
+            if c is None:
+                print(f"{str(sp_)[:34]:34s} 構築が None "
+                      f"[{time.time()-t0:.1f}s]", flush=True)
+                continue
+            yield c
+
     recs = []
-    for c in cases:
+    for c in iter_cases():
         r = audit_one_timed(c, max_depth=args.max_depth,
                             max_charts=args.max_charts,
-                            timeout=args.timeout)
+                            timeout=args.timeout, mem_mb=args.mem_mb)
         recs.append(r)
         if r["status"] == "ok" or r["status"].startswith("**"):
-            print(f"{r['name'][:34]:34s} {r['n_params']:>4d} "
+            print(f"{r['name'][:46]:46s} {r['n_params']:>4d} "
                   f"{r['upper'] or '-':>8s} {r['lower'] or '-':>8s} "
                   f"{r['exact'] or '-':>8s} {r['cert']:>5s} "
                   f"{str(r['n_charts'])+'/'+str(r['n_open']):>8s} "
@@ -173,7 +221,7 @@ def main() -> int:
                   + ("  **不健全**" if r["status"].startswith("**") else ""),
                   flush=True)
         else:
-            print(f"{r['name'][:34]:34s} {r['n_params']:>4d} "
+            print(f"{r['name'][:46]:46s} {r['n_params']:>4d} "
                   f"{'':>8s} {'':>8s} {'':>8s} {'':>5s} {'':>8s} "
                   f"{r['status']:<16s} {r.get('time', 0):>6.1f}  "
                   f"{r.get('note','')[:50]}", flush=True)
@@ -202,7 +250,7 @@ def main() -> int:
         from collections import Counter
         for rt, k in Counter(r["route"] for r in no_exact).most_common():
             print(f"    経路 {rt:20s} {k} 件")
-    err = [r for r in recs if r["status"] in ("error", "timeout")]
+    err = [r for r in recs if r["status"] in ("error", "timeout", "oom")]
     if err:
         from collections import Counter
         print(f"  打ち切り/例外 {len(err)} 件:")
